@@ -47,6 +47,7 @@ from typing import Any
 
 from google.adk.agents.run_config import RunConfig, StreamingMode
 from google.adk.apps import App
+from google.adk.artifacts import InMemoryArtifactService
 from google.adk.events import Event
 from google.adk.runners import Runner
 from google.adk.sessions import InMemorySessionService
@@ -246,7 +247,10 @@ class SessionBenchmark:
         """
         self._app_name = app.name
         self._sessions = InMemorySessionService()
-        self._runner = Runner(app=app, session_service=self._sessions)
+        # Uploads are stored as artifacts by the app's DocumentIngestPlugin.
+        self._runner = Runner(
+            app=app, session_service=self._sessions, artifact_service=InMemoryArtifactService()
+        )
         self._attachment = attachment
         self._scenario = tuple(scenario)
         self._run_config = RunConfig(streaming_mode=streaming)

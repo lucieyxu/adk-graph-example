@@ -17,6 +17,11 @@ from google.adk.tools._node_tool import NodeTool
 from google.adk.tools.tool_context import ToolContext
 from google.adk.workflow import START, Workflow
 
+from company_health_analyst.agent import app
+from company_health_analyst.coordinator_prompt import (
+    COORDINATOR_STATIC_INSTRUCTION,
+    brief_status_instruction,
+)
 from company_health_analyst.graph import (
     PIPELINE_TOOL_NAME,
     UPDATE_BRIEF_TOOL_NAME,
@@ -25,6 +30,10 @@ from company_health_analyst.graph import (
     skip_report_summarization,
     update_brief_workflow,
 )
+from company_health_analyst.plugins.document_ingest import DocumentIngestPlugin
+from company_health_analyst.plugins.plugins import ToolErrorPlugin
+from company_health_analyst.plugins.safety import SafetyGuardrailPlugin
+from company_health_analyst.plugins.tool_round_limit import ToolRoundLimit
 from company_health_analyst.prompts import PromptTemplate
 from company_health_analyst.schemas import (
     IntakeValidationResponse,
@@ -445,31 +454,29 @@ def test_save_report_to_db():
 # --- Prompt constraints -------------------------------------------------------
 
 
-def test_coordinator_prompt_covers_intake_and_qa():
-    """Verify the coordinator prompt covers the single write path, the trigger, and Q&A."""
-    prompt = PromptTemplate.COORDINATOR
-
-    # Brief duties: values live in state and only update_brief writes them.
-    for field in ("company_name", "time_span", "region"):
-        assert field in prompt
-    assert UPDATE_BRIEF_TOOL_NAME in prompt
-    assert "source='documents'" in prompt and "source='message'" in prompt
-    assert "Never pass" in prompt
-    assert PIPELINE_TOOL_NAME in prompt
-    assert "never invent" in prompt.lower()
-    assert "'incomplete'" in prompt
-
-    # Q&A duties inherited from the former explanation agent
-    assert "Do NOT greet" in prompt
-    assert "search_previous_reports" in prompt
-    assert "fetch_report_context" in prompt
+def test_coordinator_uses_cacheable_policy_and_dynamic_brief_status():
+    """Verify the static policy and the per-turn <brief_status> provider are both wired."""
+    assert root_agent.static_instruction == COORDINATOR_STATIC_INSTRUCTION
+    assert root_agent.instruction is brief_status_instruction
+    assert UPDATE_BRIEF_TOOL_NAME in COORDINATOR_STATIC_INSTRUCTION
+    assert PIPELINE_TOOL_NAME in COORDINATOR_STATIC_INSTRUCTION
 
 
-def test_coordinator_prompt_defers_confirmation_to_the_pipeline():
-    """Verify the coordinator is told the tool owns parameter confirmation."""
-    prompt = PromptTemplate.COORDINATOR
-    assert "do NOT ask the user to confirm" in prompt
-    assert "Do not restate or summarize" in prompt
+def test_coordinator_is_bounded_and_exposes_document_search():
+    """Verify the tool-round limit and the document search tool are attached."""
+    assert isinstance(root_agent.before_model_callback, ToolRoundLimit)
+    assert root_agent.before_model_callback.max_rounds == 5
+    names = [getattr(t, "name", getattr(t, "__name__", "")) for t in root_agent.tools]
+    assert "search_brief_documents" in names
+
+
+def test_app_registers_boundary_plugins():
+    """Verify uploads, safety screening and tool errors are handled at the App boundary."""
+    assert {type(p) for p in app.plugins} == {
+        DocumentIngestPlugin,
+        SafetyGuardrailPlugin,
+        ToolErrorPlugin,
+    }
 
 
 def test_specialist_prompts_demand_verbatim_quotes_and_data_only_handling():

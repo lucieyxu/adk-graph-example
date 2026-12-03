@@ -43,6 +43,7 @@ from benchmarks.report import render_markdown, summarize
 from benchmarks.results import RunResult
 from benchmarks.workflow_as_tool_benchmark import (
     SCENARIO,
+    THINKING_LEVELS,
     WATCHED_NODES,
     SessionBenchmark,
     Step,
@@ -251,6 +252,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "topology": "v2_hardened",
         "root_agent": root,
         "model": AGENT_MODEL,
+        "thinking_levels": THINKING_LEVELS,
         "streaming": args.streaming,
         "runs": args.runs,
         "warmup": args.warmup,
@@ -270,7 +272,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         {
             "Topology": f"`{root}` LlmAgent with `update_brief`, `search_brief_documents` and "
             "the guarded `run_company_health_analysis` workflow tools",
-            "Model": f"`{AGENT_MODEL}`",
+            "Model": f"`{AGENT_MODEL}`, thinking levels "
+            + ", ".join(f"{agent} `{level}`" for agent, level in THINKING_LEVELS.items()),
             "Runs": f"{summary.measured_runs} measured ({summary.ok_runs} completed), "
             f"{args.warmup} warm-up, concurrency {args.concurrency}",
             "Scenario": f"{len(V2_SCENARIO)} scripted steps, HITL forms submitted as the ADK Web "

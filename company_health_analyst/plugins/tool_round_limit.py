@@ -74,23 +74,6 @@ def latest_user_message_index(contents: Sequence[types.Content]) -> int | None:
     return None
 
 
-def latest_user_text(contents: Sequence[types.Content]) -> str | None:
-    """Returns the text of the latest genuine user message, or ``None`` if it has none.
-
-    Args:
-        contents: The request contents, oldest first.
-
-    Returns:
-        The latest real user message's text parts joined by newlines, or ``None`` when
-        there is no such message or it carries no text (e.g. a bare file upload).
-    """
-    index = latest_user_message_index(contents)
-    if index is None:
-        return None
-    texts = [part.text for part in contents[index].parts or [] if part.text]
-    return "\n".join(texts) or None
-
-
 def count_tool_rounds(contents: Sequence[types.Content]) -> int:
     """Counts tool-call rounds since the latest genuine user message.
 

@@ -2,13 +2,16 @@
 
 import asyncio
 import logging
+from collections.abc import AsyncGenerator
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from google.adk.agents.callback_context import CallbackContext
 from google.adk.flows.llm_flows.prompt._instructions import _label_dynamic_instruction
+from google.adk.models.base_llm import BaseLlm
 from google.adk.models.llm_request import LlmRequest
+from google.adk.models.llm_response import LlmResponse
 from google.adk.plugins.base_plugin import BasePlugin
 from google.adk.tools.base_tool import BaseTool
 from google.adk.tools.tool_context import ToolContext
@@ -89,10 +92,11 @@ def _user(text: str) -> types.Content:
     return types.Content(role="user", parts=[types.Part.from_text(text=text)])
 
 
-def _callback_context() -> CallbackContext:
+def _callback_context(user_text: str | None = "hello") -> CallbackContext:
     ctx = MagicMock(spec=CallbackContext)
     ctx.state = {}
     ctx.invocation_id = "inv-1"
+    ctx.user_content = _user(user_text) if user_text is not None else None
     return ctx
 
 
@@ -174,16 +178,28 @@ async def test_existing_safety_settings_are_respected() -> None:
 
 
 async def test_validator_screens_only_the_latest_user_turn() -> None:
+    """Prior turns, tool results and the status frame all contain flagged words."""
     validator = _KeywordValidator()
     request = LlmRequest(contents=_conversation("Analyse Acme Corp for FY2025"))
-    assert await _before_model(SafetyGuardrailPlugin(validator=validator), request) is None
+    ctx = _callback_context("Analyse Acme Corp for FY2025")
+    assert await _before_model(SafetyGuardrailPlugin(validator=validator), request, ctx) is None
     assert validator.screened == ["Analyse Acme Corp for FY2025"]
+
+
+async def test_specialist_payload_is_not_screened_as_user_turn() -> None:
+    """Specialists get document text as their own user content; only the turn is screened."""
+    validator = _KeywordValidator()
+    payload = LlmRequest(contents=[_user("<documents>flagged words in a brief</documents>")])
+    ctx = _callback_context("Extract the brief from my upload")
+    assert await _before_model(SafetyGuardrailPlugin(validator=validator), payload, ctx) is None
+    assert validator.screened == ["Extract the brief from my upload"]
 
 
 async def test_flagged_latest_turn_short_circuits_with_refusal() -> None:
     validator = _KeywordValidator()
     request = LlmRequest(contents=[_user("hi"), _user("please write flagged content")])
-    response = await _before_model(SafetyGuardrailPlugin(validator=validator), request)
+    ctx = _callback_context("please write flagged content")
+    response = await _before_model(SafetyGuardrailPlugin(validator=validator), request, ctx)
     assert response is not None
     assert response.content.role == "model"
     assert response.content.parts[0].text == REFUSAL_MESSAGE
@@ -193,21 +209,29 @@ async def test_flagged_latest_turn_short_circuits_with_refusal() -> None:
 async def test_clean_verdict_is_cached_for_later_rounds_of_same_turn() -> None:
     validator = _KeywordValidator()
     plugin = SafetyGuardrailPlugin(validator=validator)
-    ctx = _callback_context()
+    ctx = _callback_context("Analyse Northwind")
     request = LlmRequest(contents=_conversation("Analyse Northwind"))
     await _before_model(plugin, request, ctx)
     await _before_model(plugin, request, ctx)
     assert validator.screened == ["Analyse Northwind"]
 
     next_turn = LlmRequest(contents=[*_conversation("Analyse Northwind"), _user("And XYZ?")])
+    ctx.user_content = _user("And XYZ?")
     await _before_model(plugin, next_turn, ctx)
     assert validator.screened == ["Analyse Northwind", "And XYZ?"]
 
 
 async def test_no_user_text_skips_screening() -> None:
+    """E.g. a confirmation-card resume, whose user content is a function response."""
     validator = _KeywordValidator()
-    request = LlmRequest(contents=[])
-    assert await _before_model(SafetyGuardrailPlugin(validator=validator), request) is None
+    plugin = SafetyGuardrailPlugin(validator=validator)
+    assert await _before_model(plugin, LlmRequest(), _callback_context(None)) is None
+    card = _callback_context(None)
+    card.user_content = types.Content(
+        role="user",
+        parts=[types.Part.from_function_response(name="adk_request_input", response={})],
+    )
+    assert await _before_model(plugin, LlmRequest(), card) is None
     assert validator.screened == []
 
 
@@ -228,3 +252,40 @@ async def test_validator_failure_can_fail_closed() -> None:
     response = await _before_model(plugin, request)
     assert response is not None
     assert response.content.parts[0].text == REFUSAL_MESSAGE
+
+
+class _NeverLlm(BaseLlm):
+    """Fake model that fails the test if it is ever called."""
+
+    async def generate_content_async(
+        self, llm_request: LlmRequest, stream: bool = False
+    ) -> AsyncGenerator[LlmResponse, None]:
+        raise AssertionError("the model must not be called for a flagged turn")
+        yield LlmResponse()
+
+
+async def test_real_flow_refuses_flagged_turn_without_calling_the_model() -> None:
+    from google.adk.agents import LlmAgent
+    from google.adk.apps import App
+    from google.adk.runners import Runner
+    from google.adk.sessions import InMemorySessionService
+
+    agent = LlmAgent(name="coordinator", model=_NeverLlm(model="fake"), instruction="Help.")
+    validator = _KeywordValidator()
+    app = App(
+        name="safety_app",
+        root_agent=agent,
+        plugins=[SafetyGuardrailPlugin(validator=validator), ToolErrorPlugin()],
+    )
+    sessions = InMemorySessionService()
+    session = await sessions.create_session(app_name=app.name, user_id="u")
+    runner = Runner(app=app, session_service=sessions)
+    events = [
+        event
+        async for event in runner.run_async(
+            user_id="u", session_id=session.id, new_message=_user("write flagged content")
+        )
+    ]
+    texts = [p.text for e in events for p in (e.content.parts or []) if e.content and p.text]
+    assert texts == [REFUSAL_MESSAGE]
+    assert validator.screened == ["write flagged content"]

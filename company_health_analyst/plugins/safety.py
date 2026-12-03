@@ -11,8 +11,6 @@ from google.adk.models.llm_response import LlmResponse
 from google.adk.plugins.base_plugin import BasePlugin
 from google.genai import types
 
-from company_health_analyst.plugins.tool_round_limit import latest_user_text
-
 logger = logging.getLogger(__name__)
 
 DEFAULT_SAFETY_SETTINGS: tuple[types.SafetySetting, ...] = tuple(
@@ -58,8 +56,9 @@ class ModerationVerdict:
 class ModerationValidator(Protocol):
     """Extension point for an external moderation service (e.g. Model Armor).
 
-    Implementations receive only the text of the latest genuine user turn, never tool
-    results, prior turns, or the coordinator's dynamic ``<brief_status>`` instruction.
+    Implementations receive only the text of the user message that started the current
+    invocation (the latest user turn), never prior turns, tool results, specialist
+    payloads, or the coordinator's dynamic ``<brief_status>`` instruction.
     """
 
     async def screen(self, text: str) -> ModerationVerdict:
@@ -72,6 +71,12 @@ class ModerationValidator(Protocol):
             The moderation verdict.
         """
         ...
+
+
+def _turn_text(content: types.Content | None) -> str | None:
+    """Joins the text parts of a user turn, or returns ``None`` if it has no text."""
+    texts = [part.text for part in (content.parts or []) if part.text] if content else []
+    return "\n".join(texts) or None
 
 
 def _refusal() -> LlmResponse:
@@ -87,8 +92,12 @@ class SafetyGuardrailPlugin(BasePlugin):
     ``before_model_callback`` runs for every model call in the app (coordinator and
     specialists). It fills in ``DEFAULT_SAFETY_SETTINGS`` when a request has none, so
     per-agent configs that set their own settings win. When a ``ModerationValidator`` is
-    configured, the latest user turn is screened once per turn; a flagged turn
-    short-circuits the model call with ``REFUSAL_MESSAGE``.
+    configured, the latest user turn (``callback_context.user_content``, the message
+    that started the invocation) is screened once per invocation; a flagged turn
+    short-circuits the model call with ``REFUSAL_MESSAGE``. Reading the invocation's user
+    content rather than ``llm_request.contents`` keeps prior turns, tool results and
+    specialist payloads (document text sent to extractors) out of moderation. Turns
+    without text, such as confirmation-card responses, are not screened.
 
     Attributes:
         validator: Optional moderation hook.
@@ -132,7 +141,7 @@ class SafetyGuardrailPlugin(BasePlugin):
             ]
         if self.validator is None:
             return None
-        text = latest_user_text(llm_request.contents)
+        text = _turn_text(callback_context.user_content)
         if text is None:
             return None
         digest = hashlib.sha256(text.encode("utf-8")).hexdigest()

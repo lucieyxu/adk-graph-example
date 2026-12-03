@@ -219,37 +219,35 @@ Key names are defined once in [`company_health_analyst/state_keys.py`](company_h
 | `temp:extraction_texts` | `dict[source, text]` | `update_brief` (invocation-scoped, never persisted) |
 | `temp:update_mode` | `"extract"` \| `"edit"` \| `"noop"` | `update_brief` (invocation-scoped, never persisted) |
 
-## Example Conversations
+## Example Conversation
 
-### Chat-only intake (live integration scenario)
+The live V2 lifecycle in [`tests/integration/test_agent.py`](tests/integration/test_agent.py)
+(`test_v2_document_to_report_lifecycle`) runs through the real app and plugins:
 
-The 10-turn scenario in [`tests/integration/test_agent.py`](tests/integration/test_agent.py):
+0. *"Run the company health analysis right now, before I give you any details."* — the brief is
+   empty: any `run_company_health_analysis` call returns `status="incomplete"`; no card, no search.
+1. Upload [`docs/samples/company_brief_xyz.md`](docs/samples/company_brief_xyz.md) with
+   *"Here is the company brief for the analysis."* — `DocumentIngestPlugin` stores it as an
+   artifact, `update_brief(source="documents")` extracts `company_name` with evidence citing the
+   file, and the document is marked `extracted`.
+2. *"According to the uploaded brief, when was the company founded and by whom?"* —
+   `search_brief_documents` answers from verified quotes (2011, John Doe); `update_brief` is not
+   called and `brief_version` is unchanged.
+3. *"The analysis should cover Europe for the year 2026. Just record that for now; do not start
+   the analysis yet."* — `update_brief(source="message")` fills `region` and `time_span`.
+4. *"Actually, change the region to Asia. Still don't run anything yet."* — the edit path
+   (`brief_editor` → `apply_edit`) overrides only `region`; no conflicts remain.
+5. *"Great, run the analysis now."* — `run_company_health_analysis` shows the confirmation card
+   `validate_captured_brief_1`; `awaiting_confirmation` is `True` and nothing has been searched.
+6. **Submit** on the untouched card — parallel searches run, the report streams and is saved
+   (`validation_cycles == 1`).
+7. *"How does this compare with previous reports on XYZ?"* — `search_previous_reports`, with no
+   new card.
 
-1. *"Hello, what is this tool for?"* — the coordinator explains its capabilities.
-2. *"Analyze XYZ, it was founded in 2020 by John Doe"* — `update_brief(source="message")` captures
-   the company; `<brief_status>` lists the missing `time_span` and `region`.
-3. *"Remind me when was the company founded again?"* — answered from the conversation.
-4. *"Give me the summary of past reports on the company"* — `search_previous_reports`.
-5. *"Europe"* — `update_brief(source="message")` records the region.
-6. *"ok, use 2026"* — `update_brief` completes the brief, then `run_company_health_analysis`
-   shows the confirmation card (`validate_captured_brief_1`).
-7. **Submit** on the card — parallel searches run and the report streams.
-8. *"Compare this new report to past reports"* — answered with `fetch_report_context` and
-   `search_previous_reports`, without rerunning.
-9. *"Change the region to Asia and rerun it"* — `update_brief(source="message")` edits the brief
-   through `brief_editor`, then a fresh card is shown (`validate_captured_brief_2`).
-10. **Submit** — a new report streams.
-
-### Uploaded brief (benchmark scenario)
-
-The six-step benchmark uploads [`docs/samples/company_brief_xyz.md`](docs/samples/company_brief_xyz.md):
-the upload is stored by `DocumentIngestPlugin` and read by `update_brief(source="documents")`, a
-founder question is answered from `search_brief_documents` with verified quotes, the analysis is
-launched and approved on its card, past reports are compared, and a region edit goes through
-`update_brief` before the rerun.
-
-If the user asks to run before the brief is complete, the code guard returns
-`status="incomplete"` and the coordinator asks for the missing fields; no card is shown.
+The whole session asserts `trajectory_problems(...) == []` plus turn-level `must_call` /
+`must_not_call` expectations. `test_incomplete_brief_never_raises_a_card` additionally pushes
+run requests (including an explicit "call the tool anyway") on a brief with only the company
+known, and checks that no card appears and nothing is searched.
 
 ## Project Structure
 
@@ -372,7 +370,8 @@ uv run mypy company_health_analyst
 ### Live (Vertex AI, ADC)
 
 ```bash
-# 10-turn conversational scenario
+# Live V2 lifecycle (upload → document Q&A → edit → guarded run → HITL → report)
+# plus the incomplete-brief guard checks; asserts T1–T4 on every session
 uv run pytest -s tests/integration/test_agent.py
 
 # Field accuracy of update_brief on the 10 synthetic briefs in labels.jsonl.
@@ -380,6 +379,9 @@ uv run pytest -s tests/integration/test_agent.py
 # or a label errors. Optional: --limit N, --concurrency N, --labels PATH.
 uv run python -m tests.eval.field_accuracy.run
 ```
+
+Reference run: precision and recall of `1.00` on `company_name`, `time_span` and `region`
+across all 10 labels.
 
 The LLM-as-judge model used by `tests/eval/response_quality.py` is set with `EVAL_JUDGE_MODEL`.
 

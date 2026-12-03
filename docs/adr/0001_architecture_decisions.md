@@ -237,8 +237,10 @@ typed error boundary.**
    stay `null`, conflicting timeframes, messy typography, ambiguous geographies) and reports
    per-field precision / recall / F1. The run fails if any mandatory field's precision is below
    `1.00`, because a wrong value is worse than a missing one.
-5. **Other live checks** (ADC, not in default CI): the 10-turn conversational scenario in
-   `tests/integration/test_agent.py`, the LLM-as-judge response-quality eval
+5. **Other live checks** (ADC, not in default CI): the V2 lifecycle in
+   `tests/integration/test_agent.py` (early run on an empty brief, upload, document Q&A with
+   verified quotes, fields and an edit typed in chat, guarded run, HITL card, report, archive
+   question; T1–T4 asserted on every session), the LLM-as-judge response-quality eval
    (`EVAL_JUDGE_MODEL`), and the optional 10-run benchmark in
    `benchmarks/v2_hardened_benchmark.py` for comparison with the two baseline branches.
 

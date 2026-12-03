@@ -10,9 +10,9 @@ from typing import Any, Protocol
 from google.genai import types
 
 from company_health_analyst import state_keys as sk
+from company_health_analyst.coordinator_prompt import derive_stage
 from company_health_analyst.schemas import (
     MANDATORY_FIELDS,
-    BriefStage,
     BriefStatus,
     CompanyBrief,
     ConflictDetail,
@@ -20,13 +20,6 @@ from company_health_analyst.schemas import (
     FieldEvidence,
     MandatoryField,
 )
-
-NEXT_ACTION_RESOLVE_CONFLICTS = "resolve_conflicts"
-NEXT_ACTION_EXTRACT_DOCUMENTS = "extract_documents"
-NEXT_ACTION_PROVIDE_MISSING_FIELDS = "provide_missing_fields"
-NEXT_ACTION_AWAIT_CONFIRMATION = "await_confirmation"
-NEXT_ACTION_RUN_ANALYSIS = "run_analysis"
-NEXT_ACTION_ANSWER_OR_RERUN = "answer_questions_or_rerun_after_brief_change"
 
 
 class StateReader(Protocol):
@@ -97,22 +90,13 @@ def compute_brief_status(state: StateReader, dropped_unverified: Iterable[str] =
     missing = missing_fields(brief, conflicts)
     pending = [doc.filename for doc in read_documents_index(state) if not doc.extracted]
 
-    # Same priority as the coordinator's <brief_status> block: a pending confirmation card,
-    # then conflicts, then missing fields, then a finished report, otherwise ready.
-    stage: BriefStage
-    if state.get(sk.AWAITING_CONFIRMATION) is True:
-        stage, next_action = "awaiting_confirmation", NEXT_ACTION_AWAIT_CONFIRMATION
-    elif conflicts:
-        stage, next_action = "conflict", NEXT_ACTION_RESOLVE_CONFLICTS
-    elif missing:
-        stage = "intake"
-        next_action = (
-            NEXT_ACTION_EXTRACT_DOCUMENTS if pending else NEXT_ACTION_PROVIDE_MISSING_FIELDS
-        )
-    elif state.get(sk.IS_REPORT_CREATED) is True:
-        stage, next_action = "reported", NEXT_ACTION_ANSWER_OR_RERUN
-    else:
-        stage, next_action = "ready", NEXT_ACTION_RUN_ANALYSIS
+    stage, next_action = derive_stage(
+        missing=missing,
+        conflicts=conflicts,
+        documents_pending=pending,
+        awaiting_confirmation=state.get(sk.AWAITING_CONFIRMATION) is True,
+        report_created=state.get(sk.IS_REPORT_CREATED) is True,
+    )
 
     return BriefStatus(
         stage=stage,

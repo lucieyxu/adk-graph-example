@@ -177,7 +177,7 @@ def _read_version(state: Mapping[str, Any]) -> int:
     return raw if isinstance(raw, int) and not isinstance(raw, bool) else 0
 
 
-def _derive_stage(
+def derive_stage(
     *,
     missing: list[MandatoryField],
     conflicts: list[ConflictDetail],
@@ -186,6 +186,9 @@ def _derive_stage(
     report_created: bool,
 ) -> tuple[BriefStage, str]:
     """Derives the brief stage and the coordinator's next action from state facts.
+
+    The single source of truth for stage semantics: used both for the ``<brief_status>``
+    block and for the ``BriefStatus`` the ``update_brief`` tool returns.
 
     Priority: a pending confirmation card, then conflicts, then missing fields, then a
     finished report, otherwise ready. While the brief is incomplete or conflicted,
@@ -261,7 +264,7 @@ def brief_status_instruction(context: ReadonlyContext) -> str:
     documents_pending = _read_pending_documents(state)
     awaiting_confirmation = state.get(state_keys.AWAITING_CONFIRMATION) is True
     report_created = state.get(state_keys.IS_REPORT_CREATED) is True
-    stage, next_action = _derive_stage(
+    stage, next_action = derive_stage(
         missing=missing,
         conflicts=conflicts,
         documents_pending=documents_pending,

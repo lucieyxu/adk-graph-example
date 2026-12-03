@@ -1,5 +1,6 @@
 """Tests for the single-path ``update_brief`` write workflow."""
 
+import html
 import json
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
@@ -16,6 +17,8 @@ from google.genai import types
 
 from company_health_analyst import state_keys as sk
 from company_health_analyst.agent import app
+from company_health_analyst.coordinator_prompt import brief_status_instruction
+from company_health_analyst.errors import UserFacingToolError
 from company_health_analyst.schemas import (
     BriefStatus,
     CompanyBrief,
@@ -24,6 +27,7 @@ from company_health_analyst.schemas import (
     FieldEvidence,
     UpdateBriefRequest,
 )
+from company_health_analyst.workflows.brief_state import compute_brief_status
 from company_health_analyst.workflows.specialist_payload import (
     DATA_ONLY_NOTICE,
     build_specialist_payload,
@@ -512,3 +516,57 @@ async def test_update_brief_end_to_end_from_typed_message() -> None:
     assert stored.state[sk.COMPANY_BRIEF]["company_name"] == "Acme Corp"
     assert stored.state[sk.BRIEF_VERSION] == 1
     assert not [k for k in stored.state if k.startswith("temp:")]
+
+
+@pytest.mark.asyncio
+async def test_read_documents_without_artifact_service_is_a_user_facing_error() -> None:
+    ctx = _ctx(state={sk.DOCUMENTS: [_doc("doc-1", "brief.md")]})
+    ctx.load_artifact = AsyncMock(side_effect=ValueError("Artifact service is not initialized."))
+    with pytest.raises(UserFacingToolError):
+        await read_documents(ctx)
+
+
+@pytest.mark.asyncio
+async def test_repeated_filenames_are_cited_separately_and_both_marked() -> None:
+    ctx = _ctx(
+        state={sk.DOCUMENTS: [_doc("doc-1", "brief.md"), _doc("doc-2", "brief.md")]},
+        artifacts={"doc-1": "first", "doc-2": "second"},
+    )
+    await read_documents(ctx)
+    texts = ctx.state[sk.TEMP_EXTRACTION_TEXTS]
+    assert texts == {"brief.md": "first", "brief.md#doc-2": "second"}
+
+    await apply_extraction(None, ctx)
+    assert all(entry["extracted"] for entry in ctx.state[sk.DOCUMENTS])
+
+
+@pytest.mark.parametrize(
+    "state",
+    [
+        {},
+        {sk.COMPANY_BRIEF: dict(COMPLETE_BRIEF)},
+        {sk.COMPANY_BRIEF: dict(COMPLETE_BRIEF), sk.IS_REPORT_CREATED: True},
+        {sk.COMPANY_BRIEF: dict(COMPLETE_BRIEF), sk.AWAITING_CONFIRMATION: True},
+        {sk.COMPANY_BRIEF: {"company_name": "Acme Corp"}, sk.DOCUMENTS: [_doc("d", "a.md")]},
+        {
+            sk.COMPANY_BRIEF: {**COMPLETE_BRIEF, "region": None},
+            sk.BRIEF_CONFLICTS: [
+                ConflictDetail(
+                    field="region",
+                    candidates=[
+                        FieldEvidence(value="Europe", quote="Europe", source="a.md"),
+                        FieldEvidence(value="Asia", quote="Asia", source="b.md"),
+                    ],
+                ).model_dump()
+            ],
+        },
+    ],
+)
+def test_tool_status_agrees_with_the_coordinator_status_block(state: dict[str, Any]) -> None:
+    """update_brief's BriefStatus and <brief_status> share one stage derivation."""
+    context = MagicMock()
+    context.state = state
+    block = brief_status_instruction(context)
+    status = compute_brief_status(state)
+    assert f'stage="{status.stage}"' in block
+    assert html.escape(status.next_action, quote=False).replace('"', "&quot;") in block

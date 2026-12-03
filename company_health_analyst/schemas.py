@@ -3,22 +3,6 @@ from typing import Literal
 from pydantic import BaseModel, Field
 
 
-class PipelineInput(BaseModel):
-    """Arguments the coordinator passes when invoking the analysis pipeline tool.
-
-    These field descriptions become the tool's function declaration, so they are
-    read by the root agent's model when it decides how to call the pipeline.
-    """
-
-    company_name: str = Field(description="Name of the company to analyze.")
-    time_span: str = Field(
-        description="Target analysis timeframe (e.g., 'last year', 'Q2 2026', 'FY2025')."
-    )
-    region: str = Field(
-        description="Target geographical focus/region (e.g., 'US', 'Europe', 'Global')."
-    )
-
-
 class IntakeValidationResponse(BaseModel):
     """User response when validating captured intake parameters.
 

@@ -60,7 +60,10 @@ from company_health_analyst.app_utils.config import (
     AGENT_MODEL,
     GCP_LOCATION,
     GCP_PROJECT_ID,
-    THINKING_LEVEL,
+    THINKING_COORDINATOR,
+    THINKING_EDITOR,
+    THINKING_EXTRACTOR,
+    THINKING_SYNTHESIZER,
 )
 from company_health_analyst.graph import PIPELINE_TOOL_NAME, root_agent
 from company_health_analyst.schemas import IntakeValidationResponse
@@ -75,6 +78,17 @@ REQUEST_INPUT_FUNCTION = "adk_request_input"
 # Graph node that persists a synthesized report; its execution marks a (re)generated report.
 REPORT_NODE = "save_report_to_db"
 # Deterministic graph nodes whose inclusion in the e2e latency is verified explicitly.
+THINKING_LEVELS: dict[str, str] = {
+    agent: level.value if level is not None else "model default"
+    for agent, level in {
+        "coordinator": THINKING_COORDINATOR,
+        "extractor": THINKING_EXTRACTOR,
+        "editor": THINKING_EDITOR,
+        "synthesizer": THINKING_SYNTHESIZER,
+    }.items()
+}
+"""Per-agent thinking levels recorded with every benchmark run."""
+
 WATCHED_NODES = ("run_web_search", "run_internal_search", "join_search_results")
 DEFAULT_DOC = Path("docs/samples/company_brief_xyz.md")
 DEFAULT_OUTPUT_DIR = Path("benchmarks/results")
@@ -599,7 +613,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "root_agent": root_agent.name,
         "pipeline_tool": PIPELINE_TOOL_NAME,
         "model": AGENT_MODEL,
-        "thinking_level": THINKING_LEVEL.value,
+        "thinking_levels": THINKING_LEVELS,
         "streaming": args.streaming,
         "runs": args.runs,
         "warmup": args.warmup,
@@ -619,7 +633,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         {
             "Topology": f"`{root_agent.name}` LlmAgent calling the pipeline `Workflow` "
             f"through `NodeTool` as `{PIPELINE_TOOL_NAME}`",
-            "Model": f"`{AGENT_MODEL}`, shared thinking level `{THINKING_LEVEL.value}`",
+            "Model": f"`{AGENT_MODEL}`, thinking levels "
+            + ", ".join(f"{agent} `{level}`" for agent, level in THINKING_LEVELS.items()),
             "Runs": f"{summary.measured_runs} measured ({summary.ok_runs} completed), "
             f"{args.warmup} warm-up, concurrency {args.concurrency}",
             "Scenario": f"{len(SCENARIO)} scripted steps, HITL forms submitted as the ADK Web UI "

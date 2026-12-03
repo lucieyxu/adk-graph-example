@@ -30,6 +30,10 @@ LABELS_PATH = Path(__file__).with_name("labels.jsonl")
 
 type FlatBrief = dict[MandatoryField, str | None]
 type ExpectedValue = str | Sequence[str] | None
+type BriefLike = BaseModel | Mapping[str, Any] | Mapping[MandatoryField, Any] | None
+"""A brief as a pydantic model, a plain or field-keyed dict, or None."""
+type Label = Mapping[str, ExpectedValue] | Mapping[MandatoryField, ExpectedValue]
+"""Expected values keyed by mandatory field name."""
 
 _EDGE_PUNCTUATION = " \"'.,;:"
 
@@ -101,7 +105,7 @@ def _raw_value(value: Any) -> Any:
     return value
 
 
-def flatten_brief(brief: BaseModel | Mapping[str, Any] | None) -> FlatBrief:
+def flatten_brief(brief: BriefLike) -> FlatBrief:
     """Reduces a brief to its stripped mandatory field values.
 
     Args:
@@ -112,7 +116,7 @@ def flatten_brief(brief: BaseModel | Mapping[str, Any] | None) -> FlatBrief:
         Every mandatory field mapped to its stripped string value, or None when absent or
         blank. Non-mandatory fields are dropped.
     """
-    data: Mapping[str, Any]
+    data: Mapping[str, Any] | Mapping[MandatoryField, Any]
     if brief is None:
         data = {}
     elif isinstance(brief, BaseModel):
@@ -152,8 +156,8 @@ def values_match(predicted: str | None, expected: ExpectedValue) -> bool:
 
 
 def field_outcomes(
-    predicted: BaseModel | Mapping[str, Any] | None,
-    expected: Mapping[str, ExpectedValue],
+    predicted: BriefLike,
+    expected: Label,
 ) -> dict[MandatoryField, FieldCounts]:
     """Scores one predicted brief against its label, field by field.
 
@@ -187,7 +191,7 @@ def field_outcomes(
 
 
 def score_briefs(
-    pairs: Iterable[tuple[BaseModel | Mapping[str, Any] | None, Mapping[str, ExpectedValue]]],
+    pairs: Iterable[tuple[BriefLike, Label]],
 ) -> dict[MandatoryField, FieldCounts]:
     """Sums the per-field outcomes of ``(predicted, expected)`` pairs."""
     totals: dict[MandatoryField, FieldCounts] = {name: FieldCounts() for name in MANDATORY_FIELDS}

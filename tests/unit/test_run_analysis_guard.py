@@ -174,7 +174,9 @@ async def test_incomplete_brief_never_shows_a_card_or_searches() -> None:
         assert result["status"] == INCOMPLETE_STATUS
         assert result["missing_fields"] == ["time_span", "region"]
 
-    stored = await session_service.get_session(app_name="test_app", user_id="u", session_id=session.id)
+    stored = await session_service.get_session(
+        app_name="test_app", user_id="u", session_id=session.id
+    )
     assert stored is not None
     assert stored.state.get(sk.SEARCH_RESULTS) is None
     assert stored.state.get(sk.VALIDATION_CYCLES) is None

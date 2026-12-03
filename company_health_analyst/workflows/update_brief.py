@@ -5,9 +5,11 @@ The coordinator calls this workflow as the ``update_brief`` tool with nothing bu
 then admitted to session state only if every value is backed by a verbatim quote from the
 source it cites::
 
-    START -> collect_brief_input --extract--> read_documents --extract--> brief_extractor -> apply_extraction
-                                 --edit-----> brief_editor -> apply_edit
-                                 --noop-----> finish_without_changes <--noop-- read_documents
+    START -> collect_brief_input
+      --extract--> read_documents --extract--> brief_extractor -> apply_extraction
+                                  --noop-----> finish_without_changes
+      --edit-----> brief_editor -> apply_edit
+      --noop-----> finish_without_changes
 
 Untrusted text (documents, the typed message) lives only in ``temp:`` state, which ADK
 never persists, and reaches the specialists through ``inject_specialist_payload``.
@@ -20,7 +22,6 @@ from typing import Any
 from google.adk import Event, Workflow
 from google.adk.agents.context import Context
 from google.adk.events.event_actions import EventActions
-from google.genai import types
 
 from company_health_analyst import state_keys as sk
 from company_health_analyst.errors import UserFacingToolError
@@ -35,6 +36,7 @@ from company_health_analyst.schemas import (
     MandatoryField,
     UpdateBriefRequest,
 )
+from company_health_analyst.services.document_service import list_documents, load_document_text
 from company_health_analyst.subagents import brief_editor, brief_extractor
 from company_health_analyst.utils.verbatim import normalise, quote_is_in
 from company_health_analyst.workflows.brief_state import (
@@ -110,15 +112,6 @@ def _source_key(entry: DocumentEntry, taken: Mapping[str, str]) -> str:
     return f"{entry.filename}#{entry.doc_id}"
 
 
-def _part_text(part: types.Part) -> str:
-    """Extracts text from a stored artifact part."""
-    if part.text is not None:
-        return part.text
-    if part.inline_data is not None and part.inline_data.data is not None:
-        return part.inline_data.data.decode("utf-8", errors="replace")
-    return ""
-
-
 async def read_documents(ctx: Context) -> Event:
     """Loads unread documents and the typed message into ``temp:extraction_texts``.
 
@@ -132,20 +125,20 @@ async def read_documents(ctx: Context) -> Event:
         UserFacingToolError: If documents are pending but no artifact service is configured.
     """
     texts: dict[str, str] = {}
-    for entry in read_documents_index(ctx.state):
+    for entry in list_documents(ctx):
         if entry.extracted:
             continue
         try:
-            part = await ctx.load_artifact(entry.doc_id)
+            text = await load_document_text(ctx, entry)
         except ValueError as exc:
             raise UserFacingToolError(
                 "I couldn't open the uploaded documents right now. Please try again, or "
                 "type the brief details in chat."
             ) from exc
-        if part is None:
-            logger.warning("Document %s (%s) has no stored artifact.", entry.doc_id, entry.filename)
+        if text is None:
+            logger.warning("Document %s (%s) has no stored text.", entry.doc_id, entry.filename)
             continue
-        texts[_source_key(entry, texts)] = _part_text(part)
+        texts[_source_key(entry, texts)] = text
 
     typed: str = ctx.state.get(sk.TEMP_TYPED_MESSAGE) or ""
     if typed.strip():
@@ -209,7 +202,8 @@ class _BriefDraft:
         if value is None:
             return []
         return [
-            self.evidence.get(field) or FieldEvidence(value=value, quote=value, source=_LEGACY_SOURCE)
+            self.evidence.get(field)
+            or FieldEvidence(value=value, quote=value, source=_LEGACY_SOURCE)
         ]
 
     def set_value(self, field: MandatoryField, evidence: FieldEvidence) -> None:
@@ -374,4 +368,3 @@ update_brief_workflow = Workflow(
         (brief_editor, apply_edit),
     ],
 )
-

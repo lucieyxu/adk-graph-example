@@ -81,9 +81,7 @@ def missing_fields(
     ]
 
 
-def compute_brief_status(
-    state: StateReader, dropped_unverified: Iterable[str] = ()
-) -> BriefStatus:
+def compute_brief_status(state: StateReader, dropped_unverified: Iterable[str] = ()) -> BriefStatus:
     """Derives the deterministic brief status from session state.
 
     Args:

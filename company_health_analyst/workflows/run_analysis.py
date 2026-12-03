@@ -110,7 +110,9 @@ async def report_incomplete_brief(node_input: dict[str, Any]) -> dict[str, Any]:
 def _record_form_overrides(ctx: Context, before: dict[str, Any], after: dict[str, Any]) -> None:
     """Records evidence and bumps ``brief_version`` for values changed on the form."""
     changed = [
-        field for field in MANDATORY_FIELDS if after.get(field) and after.get(field) != before.get(field)
+        field
+        for field in MANDATORY_FIELDS
+        if after.get(field) and after.get(field) != before.get(field)
     ]
     if not changed:
         return
@@ -175,7 +177,9 @@ async def validate_intake_node(node_input: Any, ctx: Context) -> Event | Request
 
     # Step 2: Resume with human validation input
     resume_data = ctx.resume_inputs[interrupt_id]
-    form_fields = {k: v for k, v in brief_data.items() if k in IntakeValidationResponse.model_fields}
+    form_fields = {
+        k: v for k, v in brief_data.items() if k in IntakeValidationResponse.model_fields
+    }
     if isinstance(resume_data, IntakeValidationResponse):
         validated = resume_data
     elif isinstance(resume_data, dict):

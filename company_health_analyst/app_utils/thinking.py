@@ -34,7 +34,9 @@ def parse_thinking_level(raw: str | None) -> types.ThinkingLevel | None:
     # explicitly: a typo must fail at import rather than silently reach the model.
     if name not in types.ThinkingLevel.__members__:
         allowed = ", ".join(types.ThinkingLevel.__members__)
-        raise ValueError(f"Invalid THINKING_* level {raw!r}; expected one of {allowed} or 'default'.")
+        raise ValueError(
+            f"Invalid THINKING_* level {raw!r}; expected one of {allowed} or 'default'."
+        )
     return types.ThinkingLevel[name]
 
 

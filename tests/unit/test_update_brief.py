@@ -285,7 +285,10 @@ async def test_grounded_extraction_is_accepted_and_documents_marked() -> None:
     assert status.stage == "ready"
     assert status.missing_fields == [] and status.conflicts == []
     assert status.brief_version == 1
-    assert ctx.state[sk.COMPANY_BRIEF] == {**COMPLETE_BRIEF, "focus_notes": "Operational performance"}
+    assert ctx.state[sk.COMPANY_BRIEF] == {
+        **COMPLETE_BRIEF,
+        "focus_notes": "Operational performance",
+    }
     assert ctx.state[sk.BRIEF_EVIDENCE]["region"]["quote"] == "operations in Europe"
     assert ctx.state[sk.DOCUMENTS][0]["extracted"] is True
     assert status.documents_pending == []
@@ -456,9 +459,7 @@ async def test_finish_without_changes_reports_current_status() -> None:
 async def _run_turn(runner: Runner, session_id: str, message: types.Content) -> list[Event]:
     return [
         event
-        async for event in runner.run_async(
-            new_message=message, user_id="u", session_id=session_id
-        )
+        async for event in runner.run_async(new_message=message, user_id="u", session_id=session_id)
     ]
 
 
@@ -504,7 +505,9 @@ async def test_update_brief_end_to_end_from_typed_message() -> None:
         assert tool_result["brief_version"] == 1
         assert fake.calls(EDITOR) == []
 
-    stored = await session_service.get_session(app_name="test_app", user_id="u", session_id=session.id)
+    stored = await session_service.get_session(
+        app_name="test_app", user_id="u", session_id=session.id
+    )
     assert stored is not None
     assert stored.state[sk.COMPANY_BRIEF]["company_name"] == "Acme Corp"
     assert stored.state[sk.BRIEF_VERSION] == 1

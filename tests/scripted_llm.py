@@ -122,10 +122,7 @@ def hitl_response(interrupt_id: str, **fields: Any) -> types.Content:
 def request_text(llm_request: LlmRequest) -> str:
     """Concatenates every text part of a request's contents."""
     return "\n".join(
-        part.text
-        for content in llm_request.contents
-        for part in (content.parts or [])
-        if part.text
+        part.text for content in llm_request.contents for part in (content.parts or []) if part.text
     )
 
 

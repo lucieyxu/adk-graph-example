@@ -5,8 +5,11 @@ a minimal coordinator with stub tools named like the V2 tools, so the benchmark 
 (artifact-backed uploads, per-turn event recording, T1-T4 checks) is exercised end to end.
 """
 
-from collections.abc import AsyncIterator
+import json
+from collections.abc import AsyncIterator, Iterator
+from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 import pytest
 from google.adk.agents import LlmAgent
@@ -17,12 +20,31 @@ from google.genai import types
 from benchmarks.instrumentation import ADK_AGENT_LABEL, BenchmarkInstrumentation
 from benchmarks.results import RunResult
 from benchmarks.v2_hardened_benchmark import (
+    RESULTS_PREFIX,
     TRAJECTORY_CHECK,
     V2_SCENARIO,
     HardenedSessionBenchmark,
+    main,
 )
-from benchmarks.workflow_as_tool_benchmark import SCENARIO, Step
+from benchmarks.workflow_as_tool_benchmark import (
+    DEFAULT_DOC,
+    SCENARIO,
+    THINKING_LEVELS,
+    Step,
+    load_attachment,
+)
+from company_health_analyst.agent import app
 from company_health_analyst.plugins.document_ingest import DocumentIngestPlugin
+from company_health_analyst.services import document_service
+from company_health_analyst.services.document_service import Passage, PassageCandidates
+from tests.eval.trajectory import SEARCH_BRIEF_DOCUMENTS
+from tests.unit.test_search_brief_documents import FakeGenerator
+from tests.unit.test_workflow_as_tool_benchmark import (
+    ScriptedGemini,
+    _latest_function_response,
+    _latest_user_text,
+)
+from tests.unit.test_workflow_as_tool_benchmark import _reply as scripted_reply
 
 COORDINATOR = "company_health_coordinator"
 UPLOAD = types.Part(
@@ -160,3 +182,99 @@ def test_v2_scenario_replays_the_same_conversation_with_v2_tool_checks() -> None
         "3 founder question": "search_brief_documents",
         "5 compare with previous reports": "search_previous_reports",
     }
+
+
+# --------------------------------------------------------------------------- real V2 app
+
+
+class DocumentAwareGemini(ScriptedGemini):
+    """The V2 scripted coordinator, answering the founder question from the uploaded brief."""
+
+    def _coordinate(self, contents: list[types.Content]) -> types.GenerateContentResponse:
+        result = _latest_function_response(contents)
+        if result is not None and result.name == SEARCH_BRIEF_DOCUMENTS:
+            passages = dict(result.response or {}).get("passages") or []
+            quote = passages[0]["quote"] if passages else "not stated"
+            return scripted_reply(COORDINATOR, text=f'The brief says: "{quote}" (2011, John Doe).')
+        if result is None and "founded" in _latest_user_text(contents):
+            call = types.FunctionCall(
+                name=SEARCH_BRIEF_DOCUMENTS,
+                args={"query": "When was the company founded and by whom?", "mode": "excerpts"},
+            )
+            return scripted_reply(COORDINATOR, call=call)
+        return super()._coordinate(contents)
+
+
+FOUNDER_QUOTE = "XYZ was founded in late 2011 by John Doe"
+
+
+@pytest.fixture
+def document_reader() -> Iterator[FakeGenerator]:
+    """Scripts the document reader with one verified founder passage per run."""
+    reader = FakeGenerator(
+        *[PassageCandidates(passages=[Passage(filename="", quote=FOUNDER_QUOTE)])] * 4
+    )
+    with patch.object(document_service, "default_generator", return_value=reader):
+        yield reader
+
+
+async def test_v2_app_session_passes_every_step_and_trajectory_check(
+    monkeypatch: pytest.MonkeyPatch, document_reader: FakeGenerator
+) -> None:
+    DocumentAwareGemini().install(monkeypatch)
+    _cite_uploaded_file(monkeypatch)
+
+    with BenchmarkInstrumentation() as instrumentation:
+        benchmark = HardenedSessionBenchmark(app, attachment=load_attachment(DEFAULT_DOC))
+        (run,) = await benchmark.run(runs=1)
+
+    assert instrumentation.unattributed_calls == 0
+    assert run.ok, run.error
+    assert all(run.checks.values()), {k: v for k, v in run.checks.items() if not v}
+    assert run.checks[TRAJECTORY_CHECK] is True
+    assert run.checks["3 founder question: calls search_brief_documents"] is True
+    assert run.final_brief["region"] == "Asia"
+    assert [turn.label for turn in run.turns][-2:] == [
+        "6 change region to asia",
+        "6 change region to asia › HITL approve",
+    ]
+    assert document_reader.prompts, "search_brief_documents never reached the document reader"
+
+
+def test_main_records_v2_metadata_and_thinking_levels(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    document_reader: FakeGenerator,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    DocumentAwareGemini().install(monkeypatch)
+    _cite_uploaded_file(monkeypatch)
+
+    exit_code = main(["--runs", "1", "--output-dir", str(tmp_path)])
+
+    assert exit_code == 0
+    (results,) = tmp_path.glob(f"{RESULTS_PREFIX}_*.json")
+    payload = json.loads(results.read_text(encoding="utf-8"))
+    assert payload["metadata"]["topology"] == "v2_hardened"
+    assert payload["metadata"]["thinking_levels"] == THINKING_LEVELS
+    assert payload["runs"][0]["checks"][TRAJECTORY_CHECK] is True
+    out = capsys.readouterr().out
+    assert "# Session benchmark: company_health_analyst (hardened V2)" in out
+    assert "thinking levels" in out
+
+
+def _cite_uploaded_file(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Points the scripted founder passage at whatever filename the upload was stored under."""
+    original = document_service.quote_passages
+
+    async def quote_passages(query: str, documents: dict[str, str], **kwargs: Any) -> Any:
+        reader = document_service.default_generator()
+        assert isinstance(reader, FakeGenerator)
+        (filename,) = documents
+        for response in reader.responses:
+            assert isinstance(response, PassageCandidates)
+            for passage in response.passages:
+                passage.filename = filename
+        return await original(query, documents, **kwargs)
+
+    monkeypatch.setattr(document_service, "quote_passages", quote_passages)

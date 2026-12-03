@@ -9,8 +9,8 @@ follow-up questions or edit a parameter and rerun.
 
 `main` is the **Hardened V2** template: a coordinator `LlmAgent` with workflows attached as tools,
 where every correctness-critical rule (no premature run, a single writer for the brief, verbatim
-grounding) is enforced in code and checked by trajectory evals. The design rationale is recorded
-in [ADR 0001](docs/adr/0001_architecture_decisions.md).
+grounding) is enforced in code and checked by trajectory invariants. The design rationale is
+recorded in [ADR 0001](docs/adr/0001_architecture_decisions.md).
 
 ## Branches
 
@@ -27,24 +27,25 @@ The baseline branches are frozen so their benchmark numbers stay reproducible. C
 
 ```mermaid
 flowchart LR
-    User["User / ADK Web UI"] <-->|"Chat + [File: ...] refs"| Coord["company_health_coordinator<br/>(LlmAgent · LOW thinking · ToolRoundLimit)"]
+    User["User / ADK Web UI"] <-->|"Chat + [File: ...] tokens"| Coord["company_health_coordinator<br/>(LlmAgent · LOW thinking · ToolRoundLimit)"]
 
     Coord -->|"mode = excerpts or overview"| Search["search_brief_documents<br/>(Artifact Service + quote_is_in)"]
     Coord -->|"source = documents or message"| WriteWF["update_brief Workflow<br/>(Single-Path Write)"]
-    Coord -->|"trigger only (reads ctx.state)"| RunWF["run_company_health_analysis<br/>(HITL Card + Parallel Fan-Out)"]
+    Coord -->|"trigger only (reads ctx.state)"| RunWF["run_company_health_analysis Workflow<br/>(Guard + HITL Card + Parallel Fan-Out)"]
     Coord -->|"report Q&A"| Ctx["fetch_report_context<br/>search_previous_reports"]
 
-    WriteWF -->|"incomplete brief / files"| Extractor["brief_extractor<br/>(default thinking · temp: state)"]
-    WriteWF -->|"edit complete brief"| Editor["brief_editor<br/>(LOW thinking · BriefPatch)"]
-    Extractor --> Verify["Verbatim Quote & Conflict Guard<br/>(quote_is_in → ctx.state)"]
+    WriteWF -->|"extract: documents, or brief incomplete"| Extractor["brief_extractor<br/>(model-default thinking · ExtractorOutput)"]
+    WriteWF -->|"edit: message on a filled brief"| Editor["brief_editor<br/>(LOW thinking · BriefPatch)"]
+    Extractor --> Verify["apply_extraction / apply_edit<br/>(quote_is_in + conflict detection)"]
     Editor --> Verify
 
-    RunWF -->|"incomplete brief"| Guard["Return status = incomplete<br/>(T1 Code Guard)"]
+    RunWF -->|"incomplete or conflicted"| Guard["check_brief_ready → status = incomplete<br/>(T1 Code Guard)"]
     RunWF -->|"complete brief"| HITL["validate_intake_node<br/>(Cycle-Scoped RequestInput)"]
-    HITL -->|"approved"| Fan["Parallel Web + Internal Search<br/>→ JoinNode → Synthesizer (LOW)"]
+    HITL -->|"submit"| Fan["Parallel Web + Internal Search<br/>→ JoinNode → Synthesizer (LOW) → save"]
     HITL -->|"cancel"| Rejected["status = rejected_by_user"]
 
-    subgraph Plugins["App Boundary Plugins"]
+    subgraph Plugins["App Boundary Plugins (in order)"]
+        Ingest["DocumentIngestPlugin"]
         Safety["SafetyGuardrailPlugin"]
         Errors["ToolErrorPlugin"]
     end
@@ -54,87 +55,139 @@ flowchart LR
 
 ### 1. Verbatim grounding + artifact-backed documents
 
-- **Uploads become artifacts, not chat history.** `company_health_analyst/plugins/document_ingest.py`
-  intercepts uploaded files and `company_health_analyst/services/document_service.py` persists the
-  text with `ctx.save_artifact(...)` (`GcsArtifactService` when `LOGS_BUCKET_NAME` is set,
-  `InMemoryArtifactService` locally). The conversation only carries a `[File: <filename>]`
-  reference; session state only carries a lightweight `DocumentEntry`
-  (`doc_id`, `filename`, `char_count`, `truncated`, `extracted`).
+- **Uploads become artifacts, not chat history.** `DocumentIngestPlugin`
+  (`company_health_analyst/plugins/document_ingest.py`) runs in `on_user_message_callback`,
+  before the user message is persisted. Each `text/*` (or JSON / XML / YAML / CSV) upload is
+  stored by `ingest_document` in `company_health_analyst/services/document_service.py` with
+  `ctx.save_artifact(...)` and replaced by a `[File: <filename>]` token. Session state only keeps
+  a lightweight `DocumentEntry` (`doc_id`, `filename`, `char_count`, `truncated`, `extracted`).
+  Documents over 200,000 characters are truncated and flagged; re-uploading a filename replaces
+  its entry and marks it for re-extraction. The artifact service is `GcsArtifactService` when
+  `LOGS_BUCKET_NAME` is set and `InMemoryArtifactService` otherwise
+  (`company_health_analyst/app_utils/services.py`).
 - **Every value needs a quote code can find.** Specialists return `FieldEvidence(value, quote, source)`.
   `quote_is_in(text, quote)` in `company_health_analyst/utils/verbatim.py` checks the quote against
-  the source with NFKC normalisation, smart-quote and dash folding, zero-width stripping and
-  whole-word / whole-number boundaries (`2,000` never matches inside `2,000,000`). Ungrounded values
-  are dropped and listed in `BriefStatus.dropped_unverified`.
-- **Document Q&A with citations.** `search_brief_documents(query, filename=None, mode="excerpts" | "overview")`
-  returns only passages that pass `quote_is_in`, caches overviews in `document_overviews`, runs
-  under a timeout and returns a typed `{"error": ...}` payload instead of a stack trace.
+  the source it cites with NFKC normalisation, smart-quote and dash folding, zero-width stripping
+  and whole-word / whole-number boundaries (`2,000` never matches inside `2,000,000`). Ungrounded
+  values are dropped and listed in `BriefStatus.dropped_unverified`.
+- **Document Q&A with verified citations.**
+  `search_brief_documents(query, filename=None, mode="excerpts" | "overview")` returns only
+  passages that pass `quote_is_in` (adding a `note` when unverified passages were removed),
+  caches overviews in `document_overviews`, runs under a 90-second timeout, and returns a typed
+  `{"error": ...}` payload instead of a stack trace. It is read-only and never changes the brief.
 
 ### 2. Single-path `update_brief` workflow
 
-`company_health_analyst/workflows/update_brief.py` is the **only** writer of `company_brief`. The
-coordinator calls it with `UpdateBriefRequest(source="documents" | "message")` and never passes
-brief values itself.
+`company_health_analyst/workflows/update_brief.py` is the only regular writer of
+`company_brief`. The coordinator calls it with `UpdateBriefRequest(source="documents" | "message")`
+and never passes brief values itself.
 
-1. `collect_brief_input` validates the request, routes an incomplete brief to *read → extract*
-   and a complete brief to *edit*, and stores the untrusted typed message in `temp:typed_message`.
-2. `read_documents` loads unread artifacts and the message into `temp:extraction_texts`, defuses
-   closing tags (`</user_message>`, `</documents>`, `</user_request>`) and wraps the text in a
-   data-only notice.
+```
+START → collect_brief_input
+  ─extract→ read_documents ─extract→ brief_extractor → apply_extraction
+                           ─noop───→ finish_without_changes
+  ─edit───→ brief_editor → apply_edit
+  ─noop───→ finish_without_changes
+```
+
+1. `collect_brief_input` copies the latest user message into `temp:typed_message` and routes:
+   `source="documents"`, or a message while mandatory fields are still missing, goes to
+   *extract*; a message once every field is filled or awaiting a conflict choice goes to *edit*;
+   an empty message is a *noop*.
+2. `read_documents` loads unread artifacts plus the typed message into `temp:extraction_texts`
+   (noop if there is nothing to read).
 3. `brief_extractor` (`ExtractorOutput`) or `brief_editor` (`BriefPatch`) runs as an isolated,
-   single-turn specialist (`include_contents="none"`).
-4. `apply_extraction` / `apply_and_validate` verifies quotes, records `ConflictDetail`s when
-   grounded sources disagree, writes `company_brief` + `brief_evidence`, increments
-   `brief_version`, marks artifacts extracted and returns a `BriefStatus`.
+   single-turn specialist (`include_contents="none"`). Its `before_model_callback`,
+   `inject_specialist_payload` (`workflows/specialist_payload.py`), replaces the request with one
+   XML-structured user turn under a data-only notice, with `</user_message>`, `</user_request>`,
+   `</documents>` and `</document>` tags defused inside the untrusted text.
+4. `apply_extraction` / `apply_edit` keep only verbatim-grounded values, record a
+   `ConflictDetail` when grounded sources disagree (a grounded user edit resolves it), write
+   `company_brief`, `brief_evidence` and `brief_conflicts`, increment `brief_version` when
+   anything changed, mark documents extracted, and return a `BriefStatus`.
+
+Typed state reads (`read_brief`, `missing_fields`, `compute_brief_status`) live in
+`workflows/brief_state.py`.
 
 ### 3. Trigger-only `run_company_health_analysis` with code guard + cycle-scoped HITL
 
 `company_health_analyst/workflows/run_analysis.py` takes the trigger-only
 `RunAnalysisRequest(reason)` and reads the brief from `ctx.state`, so parameters cannot drift.
 
-- **Code guard (`T1`).** If a mandatory field is missing or a conflict is open, the entry node
-  returns `{"status": "incomplete", "missing_fields": [...], "conflicts": [...]}` without showing
-  a card or calling any search service.
-- **Cycle-scoped HITL.** `validate_intake_node` (`rerun_on_resume=True`) raises a `RequestInput`
-  with interrupt id `validate_captured_brief_{cycle}`. The cycle comes from `validation_cycles`,
-  which counts gates the human has *answered* and advances only on the resume pass, so a rerun
-  always gets a fresh card instead of replaying a stale answer from `ctx.resume_inputs`. The form
-  uses a `cancel` checkbox (web forms post every boolean unticked by default, so "submit untouched"
-  must mean proceed); field edits on the card are the only other path that writes the brief.
-- **Fan-out.** On approval, `run_web_search` and `run_internal_search` run in parallel, fan in to a
-  `JoinNode`, and `report_synthesizer_agent` streams the report; `save_report_to_db` persists it.
-  `skip_report_summarization` stops the coordinator from re-narrating the report.
+```
+START → check_brief_ready ─incomplete→ report_incomplete_brief
+                          ─ready─────→ validate_intake_node ─searches→ run_web_search + run_internal_search
+                                       → join_search_results → format_search_inputs
+                                       → report_synthesizer_agent → save_report_to_db
+```
+
+- **Code guard (`T1`).** If a mandatory field is missing or a conflict is open, `check_brief_ready`
+  routes to `report_incomplete_brief`, which returns
+  `{"status": "incomplete", "missing_fields": [...], "conflicts": [...]}` without showing a card or
+  calling any search service.
+- **Cycle-scoped HITL.** `validate_intake_node` (`@node(rerun_on_resume=True)`) raises a
+  `RequestInput` with interrupt id `validate_captured_brief_{cycle}` and sets
+  `awaiting_confirmation`. The cycle comes from `validation_cycles`, which counts gates the human
+  has *answered* and advances only on the resume pass, so a rerun always gets a fresh card instead
+  of replaying a stale answer from `ctx.resume_inputs`.
+- **Form semantics.** Blank fields keep the captured values. A value typed into the card overrides
+  the field and is recorded in `brief_evidence` with source `"confirmation_form"` (bumping
+  `brief_version`); this is the only write to `company_brief` outside `update_brief`. The form uses
+  a `cancel` checkbox rather than `approved`, because the web UI posts every boolean unticked by
+  default, so "submit untouched" must mean proceed.
+- **Cancel.** Ends the run without searching, does not adopt the declined values, returns
+  `status="rejected_by_user"`, and emits its own message because the coordinator is not
+  re-invoked on that path.
+- **Fan-out.** On submit, the two searches run in parallel, fan in to a `JoinNode`, and
+  `report_synthesizer_agent` streams the report; `save_report_to_db` persists it.
+  `skip_report_summarization` (`after_tool_callback` in `graph.py`) stops the coordinator from
+  re-narrating the report, but lets it explain an `incomplete` result.
 - **Why `NodeTool`.** A `Workflow` is a `BaseNode`, not a `BaseAgent`. `NodeTool` runs it in the
   caller's invocation context, so HITL interrupts, resumability and `ctx.state` are shared with the
-  coordinator. It is constructed explicitly because the public `ToolUnion` type does not include
-  `BaseNode`.
+  coordinator (`App(..., resumability_config=ResumabilityConfig(is_resumable=True))`). It is
+  constructed explicitly because the public `ToolUnion` type does not include `BaseNode`.
 
 ### 4. Cacheable `static_instruction` + `<brief_status>`
 
 `company_health_analyst/coordinator_prompt.py` splits the coordinator prompt in two:
 
 - `COORDINATOR_STATIC_INSTRUCTION`: the full policy (single-path `update_brief`, cited document
-  answers, run-trigger rules, never invent parameters), rendered once at import so the prefix is
-  served from the context cache.
-- `brief_status_instruction(context)`: an ADK `InstructionProvider` that renders a short
-  `<brief_status stage="..." next_action="...">` block from session state (pending documents,
-  conflicts, missing fields, card pending, brief snapshot). Values are JSON-escaped and
-  length-capped (`</` becomes `<\/`), so document text cannot break out of the block.
+  answers, run-trigger rules, never invent parameters). It is byte-stable, so it is cacheable
+  across turns and sessions.
+- `brief_status_instruction(context)`: an ADK `InstructionProvider` (the coordinator's dynamic
+  `instruction`) that renders
+  `<brief_status stage="..." next_action="...">` from session state: `brief_version`, a brief
+  snapshot, `missing_fields`, `conflicts`, `documents_pending`, `confirmation_card_pending` and
+  `report_created`. Values are JSON-encoded and length-capped (`</` becomes `<\/`), so document
+  text cannot break out of the block.
+
+`derive_stage` is the single source of stage semantics for both `<brief_status>` and the
+`BriefStatus` that `update_brief` returns. Priority:
+`awaiting_confirmation` > `conflict` > `intake` (missing fields) > `reported` > `ready`. While the
+brief is incomplete or conflicted, `next_action` tells the coordinator to read pending documents
+before asking the user anything.
 
 ### 5. Plugins and callbacks at the app boundary
 
+Plugins are registered on the `App` in `company_health_analyst/agent.py` in this order:
+
 | Component | Module | Role |
 | :--- | :--- | :--- |
-| `ToolErrorPlugin` | `company_health_analyst/plugins/plugins.py` | Maps expected `UserFacingToolError` / `SpecialistTimeoutError` to `{"status": "error", "user_message": ...}` so the coordinator relays a recovery message; unexpected exceptions are not swallowed. |
-| `SafetyGuardrailPlugin` | `company_health_analyst/plugins/safety.py` | Applies safety settings and exposes a pluggable moderation validator that screens only the latest user turn. |
-| `ToolRoundLimit(max_rounds=5)` | `company_health_analyst/plugins/tool_round_limit.py` | `before_model_callback` on the coordinator: counts consecutive tool rounds in the current user turn (ignoring dynamic-instruction frames) and withdraws tools with an "answer now" instruction once the cap is hit. |
-| Document ingest | `company_health_analyst/plugins/document_ingest.py` | Moves uploaded file parts into the artifact service and replaces them with `[File: ...]` references. |
+| `DocumentIngestPlugin` | `company_health_analyst/plugins/document_ingest.py` | Stores text uploads as artifacts and replaces them with `[File: ...]` tokens before the message is persisted. |
+| `SafetyGuardrailPlugin` | `company_health_analyst/plugins/safety.py` | Fills in default safety settings on every model call that has none. Optional `ModerationValidator` hook screens only the latest user turn (once per invocation) and answers a flagged turn with a refusal; fails open on validator errors unless `block_on_validator_error=True`. |
+| `ToolErrorPlugin` | `company_health_analyst/plugins/plugins.py` | Maps expected `UserFacingToolError` / `SpecialistTimeoutError` (from `errors.py`) to `{"status": "error", "user_message": ...}` so the coordinator relays a recovery message; unexpected exceptions pass through. |
 
-Expected error types live in `company_health_analyst/errors.py`.
+The coordinator also has `ToolRoundLimit(max_rounds=5)`
+(`company_health_analyst/plugins/tool_round_limit.py`) as its `before_model_callback`. It counts
+tool rounds since the user last spoke (ignoring ADK's dynamic-instruction frames) and, once the cap
+is hit, withdraws the tools and appends an "answer now" instruction so the next model call must
+reply in text.
 
 ### 6. Per-agent thinking
 
-`company_health_analyst/app_utils/thinking.py` builds a `GenerateContentConfig` per agent instead
-of one global thinking level:
+`thinking_config(level)` in `company_health_analyst/app_utils/thinking.py` builds a
+`GenerateContentConfig` per agent instead of one global thinking level (`None` keeps the model
+default). Defaults live in `company_health_analyst/app_utils/config.py`:
 
 | Agent | Default | Env var |
 | :--- | :--- | :--- |
@@ -143,8 +196,8 @@ of one global thinking level:
 | `brief_editor` | `LOW` | `THINKING_EDITOR` |
 | `report_synthesizer_agent` | `LOW` | `THINKING_SYNTHESIZER` |
 
-Set `THINKING_LEVEL_OVERRIDE` to force a single level everywhere for like-for-like benchmarking
-against the baseline branches.
+Values are `LOW`, `MEDIUM`, `HIGH` or `DEFAULT` (model default). Set `THINKING_LEVEL_OVERRIDE` to
+force one level on every agent for like-for-like benchmarking against the baseline branches.
 
 ## Session State
 
@@ -152,39 +205,48 @@ Key names are defined once in [`company_health_analyst/state_keys.py`](company_h
 
 | Key | Type | Written by |
 | :--- | :--- | :--- |
-| `company_brief` | `CompanyBrief` dict | `update_brief` only (plus HITL card edits in `run_company_health_analysis`) |
-| `brief_evidence` | `dict[field, FieldEvidence]` | `update_brief` |
+| `company_brief` | `CompanyBrief` dict | `update_brief`, plus card overrides in `validate_intake_node` |
+| `brief_evidence` | `dict[field, FieldEvidence]` | `update_brief`; card overrides use source `"confirmation_form"` |
 | `brief_conflicts` | `list[ConflictDetail]` | `update_brief` |
-| `brief_version` | `int` | `update_brief` (incremented on every accepted mutation) |
-| `documents` | `list[DocumentEntry]` | document ingest; `extracted` flag set by `update_brief` |
-| `document_overviews` | `dict[filename, str]` | `search_brief_documents` (cache) |
+| `brief_version` | `int` | incremented whenever the brief, evidence or conflicts change |
+| `documents` | `list[DocumentEntry]` | `DocumentIngestPlugin`; `extracted` flag set by `update_brief` |
+| `document_overviews` | `dict[filename, str]` | `search_brief_documents` (cache; a file's entry is dropped when it is re-uploaded) |
 | `validation_cycles` | `int` | `validate_intake_node` (answered HITL gates) |
-| `awaiting_confirmation` | `bool` | `validate_intake_node` |
-| `search_results` | `dict` | search nodes in `run_company_health_analysis` |
+| `awaiting_confirmation` | `bool` | `validate_intake_node` (`True` while a card is pending) |
+| `search_results` | `dict` | `format_search_inputs` |
 | `report_markdown`, `is_report_created` | `str`, `bool` | `save_report_to_db` |
 | `temp:typed_message` | `str` | `update_brief` (invocation-scoped, never persisted) |
 | `temp:extraction_texts` | `dict[source, text]` | `update_brief` (invocation-scoped, never persisted) |
-| `temp:update_mode` | `"extract"` \| `"edit"` | `update_brief` (invocation-scoped, never persisted) |
+| `temp:update_mode` | `"extract"` \| `"edit"` \| `"noop"` | `update_brief` (invocation-scoped, never persisted) |
 
-## Example Conversation
+## Example Conversations
 
-1. **User:** *"Hello, what is this tool for?"* — the coordinator explains its capabilities.
-2. **User:** uploads [`company_brief_xyz.md`](docs/samples/company_brief_xyz.md) and says
-   *"Analyze this company."* — the coordinator calls `update_brief(source="documents")`; only
-   quotes found verbatim in the file are accepted, and `<brief_status>` reports what is still missing.
-3. **User:** *"When was it incorporated?"* — `search_brief_documents(mode="excerpts")` answers with
-   a cited quote; no state is written.
-4. **User:** *"Give me the summary of past reports on the company."* — `search_previous_reports`.
-5. **User:** *"Europe, for 2026."* — `update_brief(source="message")` fills the remaining fields.
-6. **User:** *"Run it."* — `run_company_health_analysis` reads the brief from state and shows the
-   confirmation card (`validate_captured_brief_1`).
-7. **User:** presses **Submit** — parallel searches run and the report streams.
-8. **User:** *"Compare this new report to past reports."* — answered with `fetch_report_context`
-   and `search_previous_reports`, without rerunning.
-9. **User:** *"Change the region to Asia and rerun it."* — `update_brief(source="message")` edits
-   the brief via `brief_editor`, then `run_company_health_analysis` shows a fresh card
-   (`validate_captured_brief_2`).
-10. **User:** presses **Submit** — a new report streams.
+### Chat-only intake (live integration scenario)
+
+The 10-turn scenario in [`tests/integration/test_agent.py`](tests/integration/test_agent.py):
+
+1. *"Hello, what is this tool for?"* — the coordinator explains its capabilities.
+2. *"Analyze XYZ, it was founded in 2020 by John Doe"* — `update_brief(source="message")` captures
+   the company; `<brief_status>` lists the missing `time_span` and `region`.
+3. *"Remind me when was the company founded again?"* — answered from the conversation.
+4. *"Give me the summary of past reports on the company"* — `search_previous_reports`.
+5. *"Europe"* — `update_brief(source="message")` records the region.
+6. *"ok, use 2026"* — `update_brief` completes the brief, then `run_company_health_analysis`
+   shows the confirmation card (`validate_captured_brief_1`).
+7. **Submit** on the card — parallel searches run and the report streams.
+8. *"Compare this new report to past reports"* — answered with `fetch_report_context` and
+   `search_previous_reports`, without rerunning.
+9. *"Change the region to Asia and rerun it"* — `update_brief(source="message")` edits the brief
+   through `brief_editor`, then a fresh card is shown (`validate_captured_brief_2`).
+10. **Submit** — a new report streams.
+
+### Uploaded brief (benchmark scenario)
+
+The six-step benchmark uploads [`docs/samples/company_brief_xyz.md`](docs/samples/company_brief_xyz.md):
+the upload is stored by `DocumentIngestPlugin` and read by `update_brief(source="documents")`, a
+founder question is answered from `search_brief_documents` with verified quotes, the analysis is
+launched and approved on its card, past reports are compared, and a region edit goes through
+`update_brief` before the rerun.
 
 If the user asks to run before the brief is complete, the code guard returns
 `status="incomplete"` and the coordinator asks for the missing fields; no card is shown.
@@ -194,42 +256,45 @@ If the user asks to run before the brief is complete, the code guard returns
 ```
 company-health-analyst/
 ├── company_health_analyst/
-│   ├── agent.py                 # App definition: root agent + plugins
-│   ├── graph.py                 # company_health_coordinator wiring (tools, callbacks, thinking)
-│   ├── coordinator_prompt.py    # COORDINATOR_STATIC_INSTRUCTION + brief_status_instruction
-│   ├── prompts.py               # Specialist and synthesizer instructions
-│   ├── subagents.py             # brief_extractor, brief_editor, report_synthesizer_agent
-│   ├── nodes.py                 # HITL gate and deterministic search/persistence nodes
+│   ├── agent.py                    # App: root agent, plugins, resumability
+│   ├── graph.py                    # company_health_coordinator wiring (tools, callbacks, thinking)
+│   ├── coordinator_prompt.py       # COORDINATOR_STATIC_INSTRUCTION, brief_status_instruction, derive_stage
+│   ├── prompts.py                  # Specialist and synthesizer instructions
+│   ├── subagents.py                # brief_extractor, brief_editor, report_synthesizer_agent
 │   ├── workflows/
-│   │   ├── update_brief.py      # Single-path brief write workflow
-│   │   └── run_analysis.py      # Trigger-only analysis workflow (guard, HITL, fan-out)
+│   │   ├── update_brief.py         # Single-path brief write workflow
+│   │   ├── run_analysis.py         # Trigger-only analysis workflow (guard, HITL, fan-out, persistence)
+│   │   ├── brief_state.py          # Typed reads of the brief and derived BriefStatus
+│   │   └── specialist_payload.py   # Injection-hardened specialist input
 │   ├── plugins/
-│   │   ├── plugins.py           # ToolErrorPlugin
-│   │   ├── safety.py            # SafetyGuardrailPlugin
-│   │   ├── tool_round_limit.py  # ToolRoundLimit before_model_callback
-│   │   └── document_ingest.py   # Uploaded files → artifacts + [File: ...] refs
+│   │   ├── document_ingest.py      # DocumentIngestPlugin
+│   │   ├── safety.py               # SafetyGuardrailPlugin + ModerationValidator hook
+│   │   ├── plugins.py              # ToolErrorPlugin
+│   │   └── tool_round_limit.py     # ToolRoundLimit before_model_callback
 │   ├── services/
-│   │   └── document_service.py  # Artifact storage, overviews, verified excerpts
-│   ├── utils/verbatim.py        # normalise, contains_whole_words, quote_is_in
-│   ├── schemas.py               # Pydantic schemas (UpdateBriefRequest, BriefStatus, ...)
-│   ├── state_keys.py            # Shared session-state key constants
-│   ├── errors.py                # UserFacingToolError, SpecialistTimeoutError
-│   ├── tools.py                 # search_brief_documents, fetch_report_context, search_previous_reports
-│   ├── fast_api_app.py          # Production server with streaming SSE endpoints
-│   └── app_utils/               # Config, per-agent thinking, logging
+│   │   ├── __init__.py             # Mock web and internal search services
+│   │   └── document_service.py     # Artifact storage, overviews, verified excerpts
+│   ├── utils/verbatim.py           # normalise, contains_whole_words, quote_is_in
+│   ├── schemas.py                  # Pydantic schemas (UpdateBriefRequest, RunAnalysisRequest, BriefStatus, ...)
+│   ├── state_keys.py               # Shared session-state key constants
+│   ├── errors.py                   # UserFacingToolError, SpecialistTimeoutError
+│   ├── tools.py                    # search_brief_documents, fetch_report_context, search_previous_reports
+│   ├── fast_api_app.py             # Production server with streaming SSE endpoints
+│   └── app_utils/                  # Config, per-agent thinking, artifact/session services, logging
 ├── tests/
-│   ├── unit/                    # Offline unit tests
-│   ├── integration/             # Workflow replay (offline) and live Vertex AI tests
+│   ├── scripted_llm.py             # Offline scripted model shared by replay-style tests
+│   ├── unit/                       # Offline unit tests
+│   ├── integration/                # Workflow replay (offline) and live Vertex AI tests
 │   └── eval/
-│       ├── trajectory.py        # T1–T4 trajectory invariants
-│       ├── field_accuracy/      # Labelled briefs, scoring, CLI runner
-│       └── response_quality.py  # LLM-as-judge response quality eval
-├── benchmarks/                  # Latency and token benchmarks
+│       ├── trajectory.py           # T1–T4 trajectory invariants
+│       ├── field_accuracy/         # labels.jsonl, scoring.py, run.py
+│       └── response_quality.py     # LLM-as-judge response quality eval
+├── benchmarks/                     # Latency, token and trajectory benchmarks
 ├── docs/
-│   ├── adr/                     # Architecture decision records
-│   └── samples/                 # Synthetic sample company brief
-├── app.py                       # Local ASGI entrypoint
-├── reasoning_engine.py          # Reasoning Engine wrapper entrypoint
+│   ├── adr/                        # Architecture decision records
+│   └── samples/                    # Synthetic sample company brief
+├── app.py                          # Local ASGI entrypoint
+├── reasoning_engine.py             # Reasoning Engine wrapper entrypoint
 ├── Dockerfile
 └── pyproject.toml
 ```
@@ -244,7 +309,7 @@ company-health-analyst/
 ### Authentication (Vertex AI + ADC)
 
 All model calls go to Gemini on Vertex AI using Application Default Credentials. No API keys are
-needed or used.
+needed.
 
 ```bash
 gcloud auth application-default login
@@ -252,8 +317,8 @@ gcloud config set project <your-project-id>
 cp .env.example .env   # set GOOGLE_CLOUD_PROJECT; keep GOOGLE_GENAI_USE_VERTEXAI=true
 ```
 
-`GOOGLE_CLOUD_LOCATION` defaults to `global`. If a model returns 404, fix the location rather than
-the model name.
+`GOOGLE_CLOUD_LOCATION` defaults to `global` and `AGENT_MODEL` to `gemini-3.8-flash`. If a model
+returns 404, fix the location rather than the model name.
 
 ## Quick Start
 
@@ -267,23 +332,30 @@ and ask for an analysis.
 
 ## Testing
 
-### Offline: unit, replay and trajectory invariants
+### Offline: unit and workflow replay
 
-Runs without network access or credentials. The replay suite drives the real ADK flow with a
-scripted fake model and asserts `trajectory_problems(turns, expected) == []` for every scenario.
+Runs without network access or credentials. The replay suite uses the scripted model in
+`tests/scripted_llm.py` to drive the real ADK flow (tool dispatch, workflow graphs, HITL
+interrupts): brief capture then analysis, incomplete brief without a card, hallucinated value
+rejected, HITL field edits and blank submissions, edit then rerun with a fresh card, cancel then
+retry, and Q&A turns that must not run the analysis.
 
 ```bash
 uv run pytest tests/unit/ tests/integration/test_workflow_replay.py
 ```
 
-Trajectory invariants (`tests/eval/trajectory.py`):
+### Trajectory invariants
+
+`tests/eval/trajectory.py` reduces each turn's ADK events to a `TurnTrace` (`record_turn`), and
+`trajectory_problems(turns, expected)` returns every violation as a readable string. It is
+unit-tested in `tests/unit/test_trajectory.py` and asserted on every turn of the V2 benchmark.
 
 | Id | Invariant |
 | :--- | :--- |
-| `T1` | `run_company_health_analysis` never runs the analysis while the brief is incomplete. |
-| `T2` | Every write to `company_brief` originates from `update_brief` (or a HITL card edit). |
+| `T1` | `run_company_health_analysis` called on an incomplete brief returns `status == "incomplete"` and neither shows a card nor runs a search. |
+| `T2` | Every write to `company_brief` comes from `update_brief` or the HITL override in `run_company_health_analysis`. |
 | `T3` | The coordinator calls `update_brief` at most once per user turn. |
-| `T4` | No redundant tool calls follow a completed report or terminal action in the same turn. |
+| `T4` | No tool calls after a completed report or a HITL card in the same turn, and no identical repeat unless the brief changed. |
 
 ### Static quality gates (zero suppressions)
 
@@ -296,11 +368,12 @@ uv run mypy company_health_analyst
 ### Live (Vertex AI, ADC)
 
 ```bash
-# 10-turn conversational scenario, including uploaded-document Q&A
+# 10-turn conversational scenario
 uv run pytest -s tests/integration/test_agent.py
 
-# Field accuracy of update_brief on 10 synthetic labelled briefs.
-# Prints per-field precision/recall/F1; fails if mandatory-field precision < 1.00.
+# Field accuracy of update_brief on the 10 synthetic briefs in labels.jsonl.
+# Prints per-field precision/recall/F1; exits 1 if any mandatory field's precision < 1.00
+# or a label errors. Optional: --limit N, --concurrency N, --labels PATH.
 uv run python -m tests.eval.field_accuracy.run
 ```
 
@@ -309,7 +382,8 @@ The LLM-as-judge model used by `tests/eval/response_quality.py` is set with `EVA
 ## Benchmarks
 
 Each benchmark replays the same scripted multi-turn session against the live agent and writes
-JSON results and a Markdown report to `benchmarks/results/`.
+JSON results and a Markdown report to `benchmarks/results/`. The V2 benchmark also records every
+turn and reports each `T1`–`T4` violation as a failed check.
 
 ```bash
 # Hardened V2 (main)
@@ -327,6 +401,10 @@ git switch feature/workflow-as-tool
 uv run python -m benchmarks.workflow_as_tool_benchmark --runs 10
 ```
 
+V2 benchmark flags: `--runs` (10), `--warmup` (0), `--concurrency` (1), `--doc`
+(`docs/samples/company_brief_xyz.md`), `--streaming sse|none`, `--max-nudges` (2),
+`--turn-timeout` (300 s), `--output-dir` (`benchmarks/results`), `--log-level`.
+
 | Baseline | Branch | Headline figure |
 | :--- | :--- | :--- |
 | Topology C: Workflow-as-Root | `topology/workflow-as-root` | `28.5K` average tokens per session |
@@ -340,8 +418,9 @@ uv run python -m benchmarks.workflow_as_tool_benchmark --runs 10
 | `agents-cli playground` | Launch the local development playground |
 | `agents-cli lint` | Run code quality checks (ruff and mypy) |
 | `agents-cli eval run` | Run the agent over the eval dataset and grade the traces |
-| `uv run pytest tests/unit/ tests/integration/test_workflow_replay.py` | Offline unit, replay and trajectory tests |
+| `uv run pytest tests/unit/ tests/integration/test_workflow_replay.py` | Offline unit and replay tests |
 | `uv run python -m tests.eval.field_accuracy.run` | Field-accuracy eval (live) |
+| `uv run python -m benchmarks.v2_hardened_benchmark --runs 10` | V2 latency, token and trajectory benchmark (live) |
 | `agents-cli deploy` | Deploy the agent to Agent Runtime |
 | `agents-cli publish gemini-enterprise` | Register the deployed agent with Gemini Enterprise |
 
@@ -356,7 +435,7 @@ pre-commit install
 
 Start with [ADR 0001](docs/adr/0001_architecture_decisions.md) before changing the topology. Shared
 state keys belong in `state_keys.py`, expected tool failures should raise the types in `errors.py`,
-and any new brief-writing path must go through `update_brief` (the `T2` invariant will fail
+and any new brief-writing path must go through `update_brief` (the `T2` invariant fails
 otherwise).
 
 ## Deployment

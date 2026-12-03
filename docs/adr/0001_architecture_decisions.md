@@ -39,8 +39,8 @@ for your own agent before you pick a topology.
   comparative questions about the report. Turns are unpredictable in order and intent.
 - Inside that chat sits one well-defined task: *produce a report for a confirmed brief*. The task
   has a fixed sequence (confirm → search → join → synthesize → persist) and must be repeatable.
-- Consequence: the conversation is owned by an LLM (`Agent(mode="chat")`); the task is owned by
-  code (a `Workflow`). Neither is forced to do the other's job.
+- Consequence: the conversation is owned by an LLM (the `company_health_coordinator`
+  `LlmAgent`); the task is owned by code (a `Workflow`). Neither is forced to do the other's job.
 
 ### Q2. What is the root topology, and why?
 
@@ -53,12 +53,14 @@ for your own agent before you pick a topology.
 | Workflow-as-Tool, unhardened (Topology D) | Kept as a baseline. Simple and flexible, but the coordinator passed brief values as tool arguments (so it could invent or drift them), used `MEDIUM` thinking everywhere (`81.1s` median latency), and had no code-level guard against premature runs. |
 | **Workflow-as-Tool, hardened (V2)** | **Chosen.** The coordinator's tool choice replaces the router. Hardening moves every correctness-critical decision out of the prompt and into code. |
 
-- The coordinator is `company_health_coordinator`. Its tools are
-  `search_brief_documents`, `update_brief`, `run_company_health_analysis`,
-  `fetch_report_context` and `search_previous_reports`.
-- Workflows are attached with `NodeTool`, which runs the graph in the **caller's** invocation
-  context. HITL interrupts, resumability and `ctx.state` are therefore shared with the
-  coordinator; a nested runner would create a detached session and break all three.
+- The coordinator is `company_health_coordinator` (`company_health_analyst/graph.py`). Its tools
+  are `update_brief` and `run_company_health_analysis` (both `Workflow`s wrapped in `NodeTool`),
+  plus the function tools `search_brief_documents`, `fetch_report_context` and
+  `search_previous_reports`.
+- `NodeTool` runs the graph in the **caller's** invocation context. HITL interrupts,
+  resumability and `ctx.state` are therefore shared with the coordinator; a nested runner would
+  create a detached session and break all three. The `App` is created with
+  `ResumabilityConfig(is_resumable=True)`.
 
 ### Q3. Where is the single write path for state?
 
@@ -71,8 +73,12 @@ for your own agent before you pick a topology.
 - `run_company_health_analysis` takes the trigger-only `RunAnalysisRequest(reason)` and reads
   the brief from `ctx.state`. Parameters cannot drift between what the user confirmed and what
   the searches use.
-- Every accepted mutation increments `brief_version`. Shared key names live in
-  `company_health_analyst/state_keys.py`; no module invents string keys.
+- The human override is explicit and auditable: a value typed into the confirmation card is
+  recorded in `brief_evidence` with source `"confirmation_form"`.
+- Every mutation that changes the brief, its evidence or its conflicts increments
+  `brief_version`. Shared key names live in `company_health_analyst/state_keys.py`, and typed
+  reads of the brief go through `company_health_analyst/workflows/brief_state.py`; no module
+  invents string keys.
 - Verified by trajectory invariant **T2** (every write to `company_brief` comes from
   `update_brief` or the HITL override) and **T3** (`update_brief` at most once per user turn).
 
@@ -85,29 +91,38 @@ for your own agent before you pick a topology.
 | Choosing which tool to call this turn, answering questions, phrasing replies | LLM (`company_health_coordinator`) |
 | Extracting candidate values + quotes from documents / messages | LLM (`brief_extractor`, `brief_editor`; isolated, single-turn, structured output) |
 | Writing the report | LLM (`report_synthesizer_agent`) |
-| Routing extract vs. edit inside `update_brief` | Code (`collect_brief_input`) |
+| Routing extract vs. edit vs. no-op inside `update_brief` | Code (`collect_brief_input`, `read_documents`) |
 | Accepting or rejecting an extracted value | Code (`quote_is_in` verbatim check) |
-| Detecting conflicts between sources | Code (`apply_extraction` / `apply_and_validate`) |
-| Computing `<brief_status>` (stage, missing fields, conflicts, pending documents) | Code (`brief_status_instruction`) |
-| Refusing to run on an incomplete or conflicted brief | Code (entry guard in `run_company_health_analysis`) |
+| Detecting conflicts between sources | Code (`apply_extraction` / `apply_edit`) |
+| Computing the brief stage and next action | Code (`derive_stage`, shared by `BriefStatus` and `<brief_status>`) |
+| Refusing to run on an incomplete or conflicted brief | Code (`check_brief_ready` guard in `run_company_health_analysis`) |
 | HITL gate, parallel fan-out, join, persistence | Code (workflow nodes) |
 | Capping tool loops, mapping errors, screening input | Code (callbacks and plugins) |
+
+`derive_stage` resolves the stage with a fixed priority: `awaiting_confirmation` (a card is
+pending) > `conflict` > `intake` (missing fields) > `reported` > `ready`. While the brief is
+incomplete or conflicted, pending documents are read before the user is asked anything.
 
 ### Q5. What is the grounding and evidence policy?
 
 **Answer: every mandatory field must be backed by a verbatim quote that code can find in the
 source text; anything else is dropped.**
 
-- Specialists return `FieldEvidence(value, quote, source)`. `apply_extraction` checks each quote
-  with `quote_is_in(source_text, quote)` from `company_health_analyst/utils/verbatim.py`
-  (NFKC normalisation, smart-quote and dash folding, zero-width stripping, whole-word and
-  whole-number boundaries, so `2,000` never matches inside `2,000,000`).
+- Specialists return `FieldEvidence(value, quote, source)`. `apply_extraction` and `apply_edit`
+  check each quote with `quote_is_in(source_text, quote)` from
+  `company_health_analyst/utils/verbatim.py` against the source it cites (NFKC normalisation,
+  smart-quote and dash folding, zero-width stripping, whole-word and whole-number boundaries, so
+  `2,000` never matches inside `2,000,000`). Edits are only accepted if quoted from the user's
+  typed message.
 - Ungrounded values are discarded and reported in `BriefStatus.dropped_unverified`. Two grounded
-  sources that disagree produce a `ConflictDetail` instead of a silent overwrite.
-- Uploaded documents are stored in the ADK artifact service (`GcsArtifactService` when
-  `LOGS_BUCKET_NAME` is set, `InMemoryArtifactService` locally) by
+  sources that disagree produce a `ConflictDetail` (and the field stays empty) instead of a
+  silent overwrite; a grounded edit from the user resolves the conflict.
+- Uploaded text files are intercepted by `DocumentIngestPlugin`
+  (`company_health_analyst/plugins/document_ingest.py`) before the user message is persisted,
+  and stored in the ADK artifact service (`GcsArtifactService` when `LOGS_BUCKET_NAME` is set,
+  `InMemoryArtifactService` otherwise) by `ingest_document` in
   `company_health_analyst/services/document_service.py`. Chat history only carries a
-  `[File: <filename>]` reference and session state only carries a lightweight `DocumentEntry`.
+  `[File: <filename>]` token and session state only carries a lightweight `DocumentEntry`.
 - Document Q&A goes through `search_brief_documents(mode="excerpts" | "overview")`; returned
   passages pass the same `quote_is_in` filter, and unverified passages are removed with an
   explicit note so the coordinator never cites text that is not in the file.
@@ -125,9 +140,15 @@ source text; anything else is dropped.**
   `cancel` and choose whether to route to the searches.
 - The form uses a `cancel` checkbox rather than an `approved` flag because web forms post every
   boolean as unticked by default; "submit untouched" must mean proceed.
-- **No card is ever shown for an incomplete brief**: the entry guard returns
+- **No card is ever shown for an incomplete brief**: the `check_brief_ready` entry guard routes
+  to `report_incomplete_brief`, which returns
   `{"status": "incomplete", "missing_fields": [...], "conflicts": [...]}` before the gate, so the
   coordinator asks for what is missing instead (invariant **T1**).
+- `awaiting_confirmation` is `True` while a card is pending, which puts `<brief_status>` in the
+  `awaiting_confirmation` stage and tells the coordinator not to call the analysis again.
+- Cancelling ends the run without searching, does not adopt the declined values, and returns
+  `status="rejected_by_user"`; the node emits its own user-visible message because the
+  coordinator is not re-invoked on that path.
 - Because `NodeTool` shares the caller's context, the interrupt propagates out of the tool call
   and the same invocation resumes when the user submits.
 
@@ -142,15 +163,17 @@ source text; anything else is dropped.**
 | `brief_editor` | `LOW` | Small targeted patches on an existing brief. |
 | `report_synthesizer_agent` | `LOW` | Structured inputs are already gathered by code. |
 
-- Levels are env-overridable; `THINKING_LEVEL_OVERRIDE` forces one level everywhere for
-  like-for-like benchmarking against the baselines.
-- Token budget: the coordinator's policy is a cacheable `static_instruction` rendered once at
-  import; only the short `<brief_status>` block changes per turn, so most of the prompt prefix is
-  served from the context cache.
+- Levels are set per agent with `THINKING_COORDINATOR`, `THINKING_EXTRACTOR`, `THINKING_EDITOR`
+  and `THINKING_SYNTHESIZER` (`LOW`, `MEDIUM`, `HIGH` or `DEFAULT`); `THINKING_LEVEL_OVERRIDE`
+  forces one level everywhere for like-for-like benchmarking against the baselines.
+- Token budget: the coordinator's policy is a byte-stable `static_instruction`
+  (`COORDINATOR_STATIC_INSTRUCTION`), so it is cacheable across turns and sessions; only the
+  short, length-capped `<brief_status>` block changes per turn.
 - `ToolRoundLimit(max_rounds=5)` caps consecutive tool rounds per user turn, withdrawing tools
-  and forcing an answer when the cap is reached.
-- Specialist calls run under explicit timeouts and raise `SpecialistTimeoutError` instead of
-  hanging the turn.
+  and appending an "answer now" instruction when the cap is reached.
+- `search_brief_documents` runs under a 90-second `asyncio.timeout` and reports a timeout as a
+  user-facing error. Model calls in the document service retry transient errors (throttling,
+  5xx, network) with `tenacity`, up to three attempts.
 
 ### Q8. How is untrusted input handled, and where are the error boundaries?
 
@@ -158,44 +181,63 @@ source text; anything else is dropped.**
 typed error boundary.**
 
 - Typed messages and extraction payloads live only in `temp:` state keys
-  (`temp:typed_message`, `temp:extraction_texts`), which are invocation-scoped and never persisted
-  to the session store.
-- `read_documents` defuses closing tags (`</user_message>`, `</documents>`, `</user_request>`) and
-  wraps untrusted text in an explicit data-only notice before it reaches a specialist.
-- `<brief_status>` values are JSON-escaped and length-capped (`</` becomes `<\/`) so text from a
+  (`temp:typed_message`, `temp:extraction_texts`, `temp:update_mode`), which are
+  invocation-scoped and never persisted to the session store.
+- Specialists never see session history. `inject_specialist_payload`
+  (`company_health_analyst/workflows/specialist_payload.py`) is their `before_model_callback`: it
+  replaces the request contents with one user turn built from `temp:extraction_texts`, wraps the
+  untrusted text in `<documents>` / `<user_message>` blocks under an explicit data-only notice,
+  and defuses any `</user_message>`, `</user_request>`, `</documents>` or `</document>` tags (and
+  their opening forms) inside the text.
+- `<brief_status>` values are JSON-encoded and length-capped (`</` becomes `<\/`) so text from a
   document cannot break out of the status block.
-- `SafetyGuardrailPlugin` (`plugins/safety.py`) applies safety settings and exposes a pluggable
-  moderation hook that screens only the latest user turn.
-- `ToolErrorPlugin` (`plugins/plugins.py`) maps expected `UserFacingToolError` and
-  `SpecialistTimeoutError` to `{"status": "error", "user_message": ...}` so the coordinator relays
-  a recovery message. Unexpected exceptions are not swallowed.
-- Tools return `{"error": ...}` payloads rather than raw stack traces, so internals never leak
-  into model prompts.
+- `SafetyGuardrailPlugin` (`plugins/safety.py`) fills in default safety settings on every model
+  call that has none, and exposes a pluggable `ModerationValidator` hook that screens only the
+  latest user turn (once per invocation) and answers a flagged turn with a refusal instead of
+  calling the model. It fails open on validator errors unless `block_on_validator_error=True`.
+- `ToolErrorPlugin` (`plugins/plugins.py`) maps expected `UserFacingToolError` (including its
+  subclass `SpecialistTimeoutError`) to `{"status": "error", "user_message": ...}` so the
+  coordinator relays a recovery message. Unexpected exceptions are passed through so they
+  surface as bugs.
+- `search_brief_documents` has its own boundary and returns `{"error": ...}` payloads rather
+  than raw stack traces, so internals never leak into model prompts.
+- App plugins are registered in order `DocumentIngestPlugin`, `SafetyGuardrailPlugin`,
+  `ToolErrorPlugin` (`company_health_analyst/agent.py`).
 
 ### Q9. How is the agent evaluated?
 
-**Answer: three offline layers that run in CI, plus live checks against Vertex AI.**
+**Answer: offline unit and replay tests on every change, plus live checks against Vertex AI.**
 
-1. **Unit tests** (`tests/unit/`): every node, plugin, prompt renderer and the verbatim matcher in
-   isolation, fully offline.
-2. **Workflow replay + trajectory invariants** (`tests/integration/test_workflow_replay.py`,
-   `tests/eval/trajectory.py`): a scripted fake model drives the real ADK flow end to end across
-   multi-turn scenarios (intake from an uploaded document, document Q&A with citations,
-   hallucinated quote rejected, HITL edit and cancel, parameter edit and rerun). Each scenario
-   asserts `trajectory_problems(turns, expected) == []`:
-   - **T1**: `run_company_health_analysis` never runs the analysis while the brief is incomplete.
-   - **T2**: every write to `company_brief` originates from `update_brief` or the HITL override.
+1. **Unit tests** (`tests/unit/`): every node, plugin, prompt renderer, the verbatim matcher and
+   the trajectory checker in isolation, fully offline.
+2. **Workflow replay** (`tests/integration/test_workflow_replay.py`): the shared scripted fake
+   model in `tests/scripted_llm.py` replaces only the model calls, so the real ADK flow (tool
+   dispatch, workflow graphs, HITL interrupts) runs end to end offline. Scenarios: brief capture
+   then analysis, incomplete brief reported without a card, hallucinated value never reaching the
+   brief, HITL field edits, blank form submission, edit then rerun with a fresh card, cancel then
+   retry, and Q&A turns that must not run the analysis.
+3. **Trajectory invariants** (`tests/eval/trajectory.py`): `record_turn(events)` reduces each
+   turn's ADK events to a `TurnTrace`, and `trajectory_problems(turns, expected)` returns every
+   violation as a readable string:
+   - **T1**: `run_company_health_analysis` called on an incomplete brief returns
+     `status == "incomplete"` and neither emits a HITL card nor runs a search node.
+   - **T2**: every write to `company_brief` originates from `update_brief` or the HITL override
+     node inside `run_company_health_analysis`.
    - **T3**: `update_brief` is called at most once per user turn.
-   - **T4**: no redundant tool calls follow a completed report or terminal action in the same turn.
+   - **T4**: no tool calls after a completed report or a HITL card in the same turn, and no
+     identical repeat of a call unless the brief changed in between.
    - Scenario-level `must_call` / `must_not_call` expectations.
-3. **Field accuracy** (`tests/eval/field_accuracy/`): `update_brief` runs against 10 synthetic
-   labelled briefs (clean, missing fields that must stay `null`, conflicting timeframes, messy
-   typography, ambiguous geographies) and reports per-field precision / recall / F1. The run
-   fails if mandatory-field precision is below `1.00`.
-4. **Live checks** (ADC, not in default CI): the 10-turn conversational scenario in
-   `tests/integration/test_agent.py`, the LLM-as-judge response-quality eval, and the optional
-   10-run benchmark in `benchmarks/v2_hardened_benchmark.py` for comparison with the two
-   baseline branches.
+   The checker is unit-tested in `tests/unit/test_trajectory.py` and asserted on every turn of
+   the live V2 benchmark.
+4. **Field accuracy** (`tests/eval/field_accuracy/`, live): `update_brief` runs on Vertex AI
+   against 10 synthetic labelled briefs in `labels.jsonl` (clean briefs, missing fields that must
+   stay `null`, conflicting timeframes, messy typography, ambiguous geographies) and reports
+   per-field precision / recall / F1. The run fails if any mandatory field's precision is below
+   `1.00`, because a wrong value is worse than a missing one.
+5. **Other live checks** (ADC, not in default CI): the 10-turn conversational scenario in
+   `tests/integration/test_agent.py`, the LLM-as-judge response-quality eval
+   (`EVAL_JUDGE_MODEL`), and the optional 10-run benchmark in
+   `benchmarks/v2_hardened_benchmark.py` for comparison with the two baseline branches.
 
 ## Consequences
 
@@ -204,7 +246,8 @@ typed error boundary.**
 - Correctness-critical rules (no premature run, single writer, grounded values) are enforced by
   code and checked by trajectory invariants, so prompt edits cannot silently break them.
 - The coordinator cannot invent or drift parameters: it has no tool argument to put them in.
-- Lower latency and cost than Topology D from per-agent thinking and a cacheable static prompt.
+- Per-agent `LOW` thinking and a cacheable static prompt target lower latency and cost than
+  Topology D; `benchmarks/v2_hardened_benchmark.py` measures this against the baselines.
 - New conversational behaviour needs a prompt or tool change, not new graph routing.
 - Uploaded documents stay out of chat history, keeping per-turn prompts small.
 
@@ -216,12 +259,14 @@ typed error boundary.**
   wrong choice but cannot make the choice for it. Trajectory evals are the safety net.
 - Strict verbatim grounding rejects correct-but-paraphrased values; users are asked to clarify
   rather than having the agent guess.
-- `NodeTool` construction is explicit because the public `ToolUnion` type does not include
-  `BaseNode`; this is revisited when ADK widens the type.
+- `NodeTool` is imported from ADK's private `google.adk.tools._node_tool` module and constructed
+  explicitly, because the public `ToolUnion` type does not include `BaseNode` (passing the
+  workflow directly works at runtime but fails strict type checking). Revisit when ADK widens
+  the type.
 
 **Follow-ups**
 
-- Replace the moderation hook's default validator with a managed screening service if the
-  deployment requires it.
-- Re-run `benchmarks/v2_hardened_benchmark.py` after each ADK minor upgrade and record results
-  next to the baseline branches.
+- No moderation validator is configured by default; plug a managed screening service into
+  `SafetyGuardrailPlugin(validator=...)` if the deployment requires it.
+- Wire `trajectory_problems(...) == []` into each workflow replay scenario so T1–T4 are also
+  enforced offline on every change.

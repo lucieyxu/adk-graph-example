@@ -17,6 +17,7 @@ from benchmarks.instrumentation import (
     parse_span_name,
 )
 
+INFERENCE = "generate_content gemini-3.8-flash"
 USAGE = types.GenerateContentResponseUsageMetadata(
     prompt_token_count=1200,
     cached_content_token_count=800,
@@ -206,6 +207,40 @@ def test_spans_are_routed_only_to_the_run_active_when_they_started() -> None:
     _, spans = run.drain()
     assert [span.name for span in spans] == ["inside"]
     assert spans[0].duration_s >= 0
+
+
+def test_adk_inference_span_counts_as_one_model_call_per_request() -> None:
+    """ADK telemetry schema v2 has no ``call_llm`` span; ``generate_content`` replaces it."""
+    run = RunCollector()
+    agent = {"gen_ai.agent.name": "company_health_coordinator"}
+    with BenchmarkInstrumentation():
+        tracer = trace.get_tracer(__name__)
+        with run.activate(), tracer.start_as_current_span("invoke_agent coordinator"):
+            with tracer.start_as_current_span(INFERENCE, attributes=agent):
+                pass
+            # A generate_content span without ADK's agent attribute did not come from ADK.
+            with tracer.start_as_current_span(INFERENCE):
+                pass
+
+    _, spans = run.drain()
+    assert sorted((s.kind, s.name) for s in spans) == [
+        ("agent", "coordinator"),
+        ("llm", "call_llm"),
+    ]
+
+
+def test_legacy_call_llm_span_is_not_double_counted_with_its_inference_child() -> None:
+    """ADK telemetry schema v1 opens ``generate_content`` inside ``call_llm``; count it once."""
+    run = RunCollector()
+    agent = {"gen_ai.agent.name": "company_health_coordinator"}
+    with BenchmarkInstrumentation():
+        tracer = trace.get_tracer(__name__)
+        with run.activate(), tracer.start_as_current_span("call_llm"):
+            with tracer.start_as_current_span(INFERENCE, attributes=agent):
+                pass
+
+    _, spans = run.drain()
+    assert [(s.kind, s.name) for s in spans] == [("llm", "call_llm")]
 
 
 def test_exit_restores_the_sdk_methods() -> None:

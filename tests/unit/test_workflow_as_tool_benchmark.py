@@ -6,6 +6,7 @@ instrumentation all run unmodified without network access.
 """
 
 import json
+import re
 from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
@@ -35,28 +36,85 @@ from benchmarks.workflow_as_tool_benchmark import (
     main,
 )
 from company_health_analyst.agent import app
-from company_health_analyst.graph import PIPELINE_TOOL_NAME
+from company_health_analyst.graph import PIPELINE_TOOL_NAME, UPDATE_BRIEF_TOOL_NAME
 from company_health_analyst.schemas import IntakeValidationResponse
 
 COORDINATOR = "company_health_coordinator"
 SYNTHESIZER = "report_synthesizer_agent"
+EXTRACTOR = "brief_extractor"
+EDITOR = "brief_editor"
 TOKENS = {
     COORDINATOR: TokenUsage(prompt=1500, cached=500, thinking=60, candidates=90, total=1650),
     SYNTHESIZER: TokenUsage(prompt=700, cached=0, thinking=500, candidates=1300, total=2500),
+    EXTRACTOR: TokenUsage(prompt=4000, cached=0, thinking=300, candidates=120, total=4420),
+    EDITOR: TokenUsage(prompt=400, cached=0, thinking=40, candidates=40, total=480),
 }
-# Heading of the attached brief; ADK hands text documents to the model as text parts.
-BRIEF_MARKER = "company brief: xyz"
+# DocumentIngestPlugin replaces the upload with this token before the coordinator sees it.
+FILE_TOKEN = "[file:"
+# Heading of the attached brief, quoted verbatim by the fake extractor.
+BRIEF_HEADING_QUOTE = "Company Brief: XYZ"
 STEP_2 = "2 submit company brief (.md)"
+DYNAMIC_INSTRUCTION = "<<<BEGIN_SYSTEM_INSTRUCTION>>>"
+_DOCUMENT_SOURCE = re.compile(r'<document source="([^"]+)">')
+_USER_MESSAGE = re.compile(r"<user_message>\n(.*?)\n</user_message>", re.DOTALL)
+
+
+def _texts(content: types.Content) -> str:
+    return " ".join(part.text for part in content.parts or [] if part.text)
+
+
+def _is_real_user_message(content: types.Content) -> bool:
+    """A user turn typed by the user: not a tool result and not the <brief_status> block."""
+    parts = content.parts or []
+    text = _texts(content)
+    return (
+        content.role == "user"
+        and not any(part.function_response for part in parts)
+        and bool(text)
+        and DYNAMIC_INSTRUCTION not in text
+    )
+
+
+def _latest_user_index(contents: list[types.Content]) -> int:
+    for index in range(len(contents) - 1, -1, -1):
+        if _is_real_user_message(contents[index]):
+            return index
+    return -1
+
+
+def _latest_user_text(contents: list[types.Content]) -> str:
+    """The latest real user message, lower-cased."""
+    index = _latest_user_index(contents)
+    return _texts(contents[index]).lower() if index >= 0 else ""
+
+
+def _latest_function_response(contents: list[types.Content]) -> types.FunctionResponse | None:
+    """The most recent tool result since the user last spoke, if any."""
+    responses = [
+        part.function_response
+        for content in contents[_latest_user_index(contents) + 1 :]
+        for part in content.parts or []
+        if part.function_response
+    ]
+    return responses[-1] if responses else None
+
+
+def _region(text: str) -> str:
+    return "Asia" if "asia" in text else "Europe" if "europe" in text else ""
 
 
 class ScriptedGemini:
-    """Answers like the coordinator and the synthesizer would, keyed on ADK's agent label.
+    """Answers like the coordinator and the specialists would, keyed on ADK's agent label.
+
+    The coordinator records every brief change through ``update_brief`` and launches the
+    trigger-only analysis tool once the returned status says the brief is complete. The
+    extractor and editor quote their values verbatim from the payload they are given.
 
     Args:
         confirm_first: When True, the coordinator asks for confirmation in chat the first time
-            it sees each region instead of calling the pipeline tool, forcing a nudge.
-        launch_on_upload: When True, the coordinator launches the pipeline with a guessed region
-            as soon as the brief is uploaded, raising a form the benchmark must cancel.
+            it sees each region instead of updating the brief, forcing a nudge.
+        launch_on_upload: When True, the coordinator launches the analysis as soon as the
+            brief is uploaded, before region and time period are known.
     """
 
     def __init__(self, *, confirm_first: bool = False, launch_on_upload: bool = False) -> None:
@@ -85,20 +143,35 @@ class ScriptedGemini:
         agent = (getattr(config, "labels", None) or {})[ADK_AGENT_LABEL]
         if agent == SYNTHESIZER:
             return _reply(agent, text="# XYZ Company Health Report")
-        parts = contents[-1].parts or []
-        if any(part.function_response for part in parts):
+        if agent == EXTRACTOR:
+            return _reply(agent, text=json.dumps(_extract(_texts(contents[-1]))))
+        if agent == EDITOR:
+            return _reply(agent, text=json.dumps(_edit(_texts(contents[-1]))))
+        return self._coordinate(contents)
+
+    def _coordinate(self, contents: list[types.Content]) -> types.GenerateContentResponse:
+        agent = COORDINATOR
+        text = _latest_user_text(contents)
+        result = _latest_function_response(contents)
+        if result is not None:
+            status = dict(result.response or {})
+            if result.name == UPDATE_BRIEF_TOOL_NAME:
+                if status.get("stage") in ("ready", "reported") or (
+                    self._launch_on_upload and FILE_TOKEN in text
+                ):
+                    return _reply(agent, call=_pipeline_call())
+                return _reply(agent, text="Thanks for the XYZ brief. Which region and time period?")
+            if result.name == PIPELINE_TOOL_NAME:
+                return _reply(agent, text="I still need the region and time period.")
             return _reply(agent, text="Compared with the 2024 report, margins improved to 26%.")
-        text = " ".join(part.text for part in parts if part.text).lower()
-        if BRIEF_MARKER in text:
-            if self._launch_on_upload:
-                return _reply(agent, call=_pipeline_call("Global"))
-            return _reply(agent, text="Thanks for the XYZ brief. Which region and time period?")
-        region = "Asia" if "asia" in text else "Europe" if "europe" in text else ""
+        if FILE_TOKEN in text:
+            return _reply(agent, call=_update_brief_call("documents"))
+        region = _region(text)
         if region and self._confirm_first and region not in self._confirmed:
             self._confirmed.add(region)
             return _reply(agent, text=f"Shall I run XYZ for {region} 2026?")
         if region:
-            return _reply(agent, call=_pipeline_call(region))
+            return _reply(agent, call=_update_brief_call("message"))
         if "compare" in text:
             call = types.FunctionCall(name="search_previous_reports", args={"query": "XYZ"})
             return _reply(agent, call=call)
@@ -107,9 +180,42 @@ class ScriptedGemini:
         return _reply(agent, text="I analyze company health. Which company should I look at?")
 
 
-def _pipeline_call(region: str) -> types.FunctionCall:
-    args = {"company_name": "XYZ", "time_span": "2026", "region": region}
-    return types.FunctionCall(name=PIPELINE_TOOL_NAME, args=args)
+def _evidence(value: str, quote: str, source: str) -> dict[str, str]:
+    return {"value": value, "quote": quote, "source": source}
+
+
+def _user_message(payload: str) -> str:
+    # The data-only notice also names the tag, so take the last (real) block.
+    matches = _USER_MESSAGE.findall(payload)
+    return matches[-1] if matches else ""
+
+
+def _extract(payload: str) -> dict[str, Any]:
+    """Extractor output: company from the brief document, region and year from the message."""
+    output: dict[str, Any] = {}
+    sources = _DOCUMENT_SOURCE.findall(payload)
+    if sources:
+        output["company_name"] = [_evidence("XYZ", BRIEF_HEADING_QUOTE, sources[0])]
+    message = _user_message(payload)
+    if region := _region(message.lower()):
+        output["region"] = [_evidence(region, region, "message")]
+    if "2026" in message:
+        output["time_span"] = [_evidence("2026", "2026", "message")]
+    return output
+
+
+def _edit(payload: str) -> dict[str, Any]:
+    """Editor output: the region the user's message switches to."""
+    region = _region(_user_message(payload).lower())
+    return {"region": _evidence(region, region, "message")} if region else {}
+
+
+def _update_brief_call(source: str) -> types.FunctionCall:
+    return types.FunctionCall(name=UPDATE_BRIEF_TOOL_NAME, args={"source": source})
+
+
+def _pipeline_call() -> types.FunctionCall:
+    return types.FunctionCall(name=PIPELINE_TOOL_NAME, args={"reason": "run"})
 
 
 def _reply(
@@ -167,9 +273,12 @@ async def test_every_request_and_node_is_counted(monkeypatch: pytest.MonkeyPatch
             "6 change region to asia › HITL approve",
         ]
         components = [call.component for call in run.llm_calls]
-        # One coordinator request per message, plus one after search_previous_reports returns;
-        # none after the approved pipeline, whose report the coordinator does not re-narrate.
-        assert components.count(COORDINATOR) == 7
+        # One coordinator request per message, plus one after each update_brief and
+        # search_previous_reports result; none after the approved pipeline, whose report the
+        # coordinator does not re-narrate.
+        assert components.count(COORDINATOR) == 10
+        assert components.count(EXTRACTOR) == 2
+        assert components.count(EDITOR) == 1
         assert components.count(SYNTHESIZER) == 2
         assert all(call.via_adk for call in run.llm_calls)
         assert run.tokens == sum((TOKENS[c] for c in components), TokenUsage())
@@ -185,7 +294,7 @@ async def test_every_request_and_node_is_counted(monkeypatch: pytest.MonkeyPatch
 
     summary = summarize(runs, unattributed_requests=unattributed, watched_nodes=WATCHED_NODES)
     acc = summary.accounting
-    assert acc.sdk_requests == acc.adk_requests == acc.adk_call_llm_spans == 18
+    assert acc.sdk_requests == acc.adk_requests == acc.adk_call_llm_spans == 30
     assert acc.direct_requests == {}
     assert acc.requests_outside_turn_window == 0
     assert acc.spans_outside_turn_window == 0
@@ -207,15 +316,18 @@ async def test_stalled_step_is_nudged_until_the_report_runs(
     assert sum(turn.kind == "nudge" for turn in run.turns) == 2
 
 
-async def test_form_from_an_unrequested_launch_is_cancelled(
+async def test_unrequested_launch_on_an_incomplete_brief_is_blocked(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """An early launch hits the analysis guard: no form, no search, later steps unaffected."""
     (run,), _ = await _benchmark(1, ScriptedGemini(launch_on_upload=True), monkeypatch)
 
     assert run.ok, run.error
     assert run.checks[f"{STEP_2}: does not launch the analysis"] is False
-    cancelled = next(t for t in run.turns if t.label == f"{STEP_2} › HITL cancel")
-    assert not {span.name for span in cancelled.spans} & set(WATCHED_NODES)
+    upload = [t for t in run.turns if t.label.startswith(STEP_2)]
+    assert [t.label for t in upload] == [STEP_2]
+    assert upload[0].hitl_requests == []
+    assert not {span.name for span in upload[0].spans} & set(WATCHED_NODES)
     assert run.checks["4 run europe 2026: report generated"]
     assert run.checks["6 change region to asia: report generated"]
     assert run.final_brief["region"] == "Asia"

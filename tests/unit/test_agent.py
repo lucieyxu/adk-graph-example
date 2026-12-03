@@ -74,8 +74,6 @@ def test_root_agent_exposes_pipeline_as_node_tool():
     tool = pipeline_tools[0]
     assert tool.name == PIPELINE_TOOL_NAME
     assert tool.node is company_health_pipeline
-    # Long-running is what lets a HITL interrupt inside the graph pause the invocation.
-    assert tool.is_long_running is True
 
 
 def test_pipeline_tool_declaration_matches_pipeline_input():

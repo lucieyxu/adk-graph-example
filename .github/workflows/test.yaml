@@ -4,6 +4,7 @@ on:
   pull_request:
     branches:
       - main
+      - feature/v2-hardening
   workflow_dispatch:
 
 jobs:

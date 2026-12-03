@@ -76,7 +76,7 @@ REQUEST_INPUT_FUNCTION = "adk_request_input"
 REPORT_NODE = "save_report_to_db"
 # Deterministic graph nodes whose inclusion in the e2e latency is verified explicitly.
 WATCHED_NODES = ("run_web_search", "run_internal_search", "join_search_results")
-DEFAULT_DOC = Path("docs/Company Brief_ XYZ.md")
+DEFAULT_DOC = Path("docs/samples/company_brief_xyz.md")
 DEFAULT_OUTPUT_DIR = Path("benchmarks/results")
 RESULTS_PREFIX = "workflow_as_tool_benchmark"
 MAX_ATTACHMENT_BYTES = 5 * 1024 * 1024

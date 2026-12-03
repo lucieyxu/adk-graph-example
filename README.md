@@ -332,13 +332,16 @@ and ask for an analysis.
 
 ## Testing
 
-### Offline: unit and workflow replay
+### Offline: unit, workflow replay and trajectory invariants
 
 Runs without network access or credentials. The replay suite uses the scripted model in
 `tests/scripted_llm.py` to drive the real ADK flow (tool dispatch, workflow graphs, HITL
-interrupts): brief capture then analysis, incomplete brief without a card, hallucinated value
-rejected, HITL field edits and blank submissions, edit then rerun with a fresh card, cancel then
-retry, and Q&A turns that must not run the analysis.
+interrupts) across 10 multi-turn scenarios: brief capture then analysis, intake from an uploaded
+document (`update_brief(source="documents")`), a mid-intake document question answered with
+verified citations (an invented passage is filtered out), incomplete brief without a card,
+hallucinated value rejected, HITL field edits and blank submissions, edit then rerun with a fresh
+card, cancel then retry, and Q&A turns that must not run the analysis. Every turn is recorded with
+`record_turn` and every scenario asserts `trajectory_problems(turns, expected) == []`.
 
 ```bash
 uv run pytest tests/unit/ tests/integration/test_workflow_replay.py
@@ -348,7 +351,8 @@ uv run pytest tests/unit/ tests/integration/test_workflow_replay.py
 
 `tests/eval/trajectory.py` reduces each turn's ADK events to a `TurnTrace` (`record_turn`), and
 `trajectory_problems(turns, expected)` returns every violation as a readable string. It is
-unit-tested in `tests/unit/test_trajectory.py` and asserted on every turn of the V2 benchmark.
+asserted on every replay scenario, unit-tested in `tests/unit/test_trajectory.py`, and checked on
+every turn of the live V2 benchmark.
 
 | Id | Invariant |
 | :--- | :--- |

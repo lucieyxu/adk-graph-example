@@ -212,10 +212,12 @@ typed error boundary.**
    the trajectory checker in isolation, fully offline.
 2. **Workflow replay** (`tests/integration/test_workflow_replay.py`): the shared scripted fake
    model in `tests/scripted_llm.py` replaces only the model calls, so the real ADK flow (tool
-   dispatch, workflow graphs, HITL interrupts) runs end to end offline. Scenarios: brief capture
-   then analysis, incomplete brief reported without a card, hallucinated value never reaching the
-   brief, HITL field edits, blank form submission, edit then rerun with a fresh card, cancel then
-   retry, and Q&A turns that must not run the analysis.
+   dispatch, workflow graphs, HITL interrupts) runs end to end offline. Ten scenarios: brief
+   capture then analysis, intake from an uploaded document, a mid-intake document question
+   answered with verified citations (an invented passage is filtered out), incomplete brief
+   reported without a card, hallucinated value never reaching the brief, HITL field edits, blank
+   form submission, edit then rerun with a fresh card, cancel then retry, and Q&A turns that must
+   not run the analysis. Every scenario asserts the trajectory invariants below.
 3. **Trajectory invariants** (`tests/eval/trajectory.py`): `record_turn(events)` reduces each
    turn's ADK events to a `TurnTrace`, and `trajectory_problems(turns, expected)` returns every
    violation as a readable string:
@@ -227,8 +229,9 @@ typed error boundary.**
    - **T4**: no tool calls after a completed report or a HITL card in the same turn, and no
      identical repeat of a call unless the brief changed in between.
    - Scenario-level `must_call` / `must_not_call` expectations.
-   The checker is unit-tested in `tests/unit/test_trajectory.py` and asserted on every turn of
-   the live V2 benchmark.
+   The checker asserts `trajectory_problems(turns, expected) == []` on every replay scenario, is
+   unit-tested in `tests/unit/test_trajectory.py`, and runs on every turn of the live V2
+   benchmark.
 4. **Field accuracy** (`tests/eval/field_accuracy/`, live): `update_brief` runs on Vertex AI
    against 10 synthetic labelled briefs in `labels.jsonl` (clean briefs, missing fields that must
    stay `null`, conflicting timeframes, messy typography, ambiguous geographies) and reports
@@ -268,5 +271,5 @@ typed error boundary.**
 
 - No moderation validator is configured by default; plug a managed screening service into
   `SafetyGuardrailPlugin(validator=...)` if the deployment requires it.
-- Wire `trajectory_problems(...) == []` into each workflow replay scenario so T1–T4 are also
-  enforced offline on every change.
+- Re-run `benchmarks/v2_hardened_benchmark.py` after each ADK minor upgrade and compare with the
+  baseline branches.

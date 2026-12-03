@@ -515,3 +515,23 @@ async def test_validate_intake_node_records_form_edits_as_evidence():
     assert ctx.state["company_brief"]["focus_notes"] == "margins"
     assert ctx.state["brief_evidence"]["region"]["source"] == "confirmation_form"
     assert ctx.state["brief_version"] == 4
+
+
+def test_extractor_prompt_leaves_ambiguous_values_empty():
+    """Verify a value the source itself calls undecided or ambiguous is not extracted.
+
+    A verbatim quote proves a word appears in the source, not that the source commits to
+    it, so the prompt must tell the extractor to skip values the source flags as unclear.
+    """
+    prompt = " ".join(PromptTemplate.BRIEF_EXTRACTOR.split())
+    assert "undecided, ambiguous, or could refer to more than one" in prompt
+    assert "return no entry for that field" in prompt
+
+
+def test_extractor_prompt_asks_for_bare_values():
+    """Verify values exclude annotations, so 'Q3-Q4 2025 (calendar)' is stored as 'Q3-Q4 2025'.
+
+    The quote keeps the full source span; only the value is trimmed to the field itself.
+    """
+    prompt = " ".join(PromptTemplate.BRIEF_EXTRACTOR.split())
+    assert "without parenthetical notes" in prompt

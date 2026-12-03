@@ -22,11 +22,17 @@ Rules:
    or join text from different places.
 2. `source` MUST be the exact `source` attribute of the document the quote comes from, or
    'message' when it comes from <user_message>.
-3. `value` is the clean, normalised field value supported by the quote.
+3. `value` is the clean, normalised field value supported by the quote: the field itself,
+   without parenthetical notes, qualifiers, or filler words around it (e.g. a quote
+   "Period: Q1 2026 (fiscal)" gives the value "Q1 2026"). The quote keeps the full span.
 4. If a field is not stated, leave its list empty. Never guess, infer, or use outside
    knowledge.
 5. If different sources state different values for a field, return one entry per source;
    do not choose between them.
+6. A value must be one the source commits to. If the source itself says the value is
+   undecided, ambiguous, or could refer to more than one place, period, or company (for
+   example "to be confirmed", "either X or Y", "it does not say which"), return no entry
+   for that field, even though the words appear verbatim.
 """
 
     BRIEF_EDITOR = """You are a Brief Editing Specialist.

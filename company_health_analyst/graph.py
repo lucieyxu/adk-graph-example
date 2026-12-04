@@ -1,5 +1,6 @@
 from typing import Any
 
+from google.genai import types as genai_types
 from google.adk.agents import LlmAgent
 from google.adk.tools.base_tool import BaseTool
 
@@ -11,12 +12,10 @@ from google.adk.tools._node_tool import NodeTool
 from google.adk.tools.tool_context import ToolContext
 
 from company_health_analyst.app_utils.config import AGENT_MODEL, THINKING_COORDINATOR
-from company_health_analyst.app_utils.thinking import thinking_config
 from company_health_analyst.coordinator_prompt import (
     COORDINATOR_STATIC_INSTRUCTION,
     brief_status_instruction,
 )
-from company_health_analyst.plugins.tool_round_limit import ToolRoundLimit
 from company_health_analyst.tools import (
     fetch_report_context,
     search_brief_documents,
@@ -76,11 +75,9 @@ async def skip_report_summarization(
     return None
 
 
-MAX_TOOL_ROUNDS = 5
-"""Tool rounds the coordinator may chain in one user turn before it must answer in text."""
-
 # The policy is a byte-stable `static_instruction` (cacheable across turns and sessions);
 # the per-turn <brief_status> block is the dynamic `instruction`, rendered from state.
+# Runaway tool loops are bounded by ADK's RunConfig.max_llm_calls (ADK_MAX_LLM_CALLS).
 root_agent = LlmAgent(
     name="company_health_coordinator",
     model=AGENT_MODEL,
@@ -93,7 +90,6 @@ root_agent = LlmAgent(
         fetch_report_context,
         search_previous_reports,
     ],
-    before_model_callback=ToolRoundLimit(max_rounds=MAX_TOOL_ROUNDS),
     after_tool_callback=skip_report_summarization,
-    generate_content_config=thinking_config(THINKING_COORDINATOR),
+    generate_content_config=genai_types.GenerateContentConfig(thinking_config=THINKING_COORDINATOR),
 )

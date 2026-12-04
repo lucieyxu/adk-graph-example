@@ -80,8 +80,8 @@ REQUEST_INPUT_FUNCTION = "adk_request_input"
 REPORT_NODE = "save_report_to_db"
 # Deterministic graph nodes whose inclusion in the e2e latency is verified explicitly.
 THINKING_LEVELS: dict[str, str] = {
-    agent: level.value if level is not None else "model default"
-    for agent, level in {
+    agent: thinking.thinking_level.value if thinking.thinking_level else "model default"
+    for agent, thinking in {
         "coordinator": THINKING_COORDINATOR,
         "extractor": THINKING_EXTRACTOR,
         "editor": THINKING_EDITOR,

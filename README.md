@@ -27,7 +27,7 @@ The baseline branches are frozen so their benchmark numbers stay reproducible. C
 
 ```mermaid
 flowchart LR
-    User["User / ADK Web UI"] <-->|"Chat + [File: ...] tokens"| Coord["company_health_coordinator<br/>(LlmAgent · LOW thinking · ToolRoundLimit)"]
+    User["User / ADK Web UI"] <-->|"Chat + [File: ...] tokens"| Coord["company_health_coordinator<br/>(LlmAgent · LOW thinking)"]
 
     Coord -->|"mode = excerpts or overview"| Search["search_brief_documents<br/>(Artifact Service + quote_is_in)"]
     Coord -->|"source = documents or message"| WriteWF["update_brief Workflow<br/>(Single-Path Write)"]
@@ -177,27 +177,25 @@ Plugins are registered on the `App` in `company_health_analyst/agent.py` in this
 | `SafetyGuardrailPlugin` | `company_health_analyst/plugins/safety.py` | Fills in default safety settings on every model call that has none. Optional `ModerationValidator` hook screens only the latest user turn (once per invocation) and answers a flagged turn with a refusal; fails open on validator errors unless `block_on_validator_error=True`. |
 | `ToolErrorPlugin` | `company_health_analyst/plugins/plugins.py` | Maps expected `UserFacingToolError` / `SpecialistTimeoutError` (from `errors.py`) to `{"status": "error", "user_message": ...}` so the coordinator relays a recovery message; unexpected exceptions pass through. |
 
-The coordinator also has `ToolRoundLimit(max_rounds=5)`
-(`company_health_analyst/plugins/tool_round_limit.py`) as its `before_model_callback`. It counts
-tool rounds since the user last spoke (ignoring ADK's dynamic-instruction frames) and, once the cap
-is hit, withdraws the tools and appends an "answer now" instruction so the next model call must
-reply in text.
+Runaway tool loops are bounded by ADK's built-in `RunConfig.max_llm_calls`, set through the
+`ADK_MAX_LLM_CALLS` environment variable (`20` in `.env.example` and in the Terraform service
+definition). A run that exceeds it stops with `LlmCallsLimitExceededError`.
 
 ### 6. Per-agent thinking
 
-`thinking_config(level)` in `company_health_analyst/app_utils/thinking.py` builds a
-`GenerateContentConfig` per agent instead of one global thinking level (`None` keeps the model
-default). Defaults live in `company_health_analyst/app_utils/config.py`:
+Each agent gets its own `types.ThinkingConfig`, defined directly in
+`company_health_analyst/app_utils/config.py` and passed as-is to the agent's
+`GenerateContentConfig`, instead of one global thinking level:
 
-| Agent | Default | Env var |
+| Agent | Setting | Thinking level |
 | :--- | :--- | :--- |
-| `company_health_coordinator` | `LOW` | `THINKING_COORDINATOR` |
-| `brief_extractor` | model default | `THINKING_EXTRACTOR` |
-| `brief_editor` | `LOW` | `THINKING_EDITOR` |
-| `report_synthesizer_agent` | `LOW` | `THINKING_SYNTHESIZER` |
+| `company_health_coordinator` | `THINKING_COORDINATOR` | `LOW` |
+| `brief_extractor` | `THINKING_EXTRACTOR` | model default (`ThinkingConfig()`) |
+| `brief_editor` | `THINKING_EDITOR` | `LOW` |
+| `report_synthesizer_agent` | `THINKING_SYNTHESIZER` | `LOW` |
 
-Values are `LOW`, `MEDIUM`, `HIGH` or `DEFAULT` (model default). Set `THINKING_LEVEL_OVERRIDE` to
-force one level on every agent for like-for-like benchmarking against the baseline branches.
+To change a level (for example `MEDIUM` everywhere for a like-for-like benchmark against the
+baseline branches), edit the object in `config.py`.
 
 ## Session State
 
@@ -267,8 +265,7 @@ company-health-analyst/
 │   ├── plugins/
 │   │   ├── document_ingest.py      # DocumentIngestPlugin
 │   │   ├── safety.py               # SafetyGuardrailPlugin + ModerationValidator hook
-│   │   ├── plugins.py              # ToolErrorPlugin
-│   │   └── tool_round_limit.py     # ToolRoundLimit before_model_callback
+│   │   └── plugins.py              # ToolErrorPlugin
 │   ├── services/
 │   │   ├── __init__.py             # Mock web and internal search services
 │   │   └── document_service.py     # Artifact storage, overviews, verified excerpts
@@ -394,9 +391,6 @@ turn and reports each `T1`–`T4` violation as a failed check.
 ```bash
 # Hardened V2 (main)
 uv run python -m benchmarks.v2_hardened_benchmark --runs 10
-
-# Uniform thinking for a like-for-like comparison with Topology D
-THINKING_LEVEL_OVERRIDE=MEDIUM uv run python -m benchmarks.v2_hardened_benchmark --runs 10
 
 # Topology C baseline
 git switch topology/workflow-as-root

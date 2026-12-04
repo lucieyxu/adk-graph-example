@@ -1,4 +1,5 @@
 import os
+from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
@@ -33,7 +34,6 @@ from company_health_analyst.graph import (
 from company_health_analyst.plugins.document_ingest import DocumentIngestPlugin
 from company_health_analyst.plugins.plugins import ToolErrorPlugin
 from company_health_analyst.plugins.safety import SafetyGuardrailPlugin
-from company_health_analyst.plugins.tool_round_limit import ToolRoundLimit
 from company_health_analyst.prompts import PromptTemplate
 from company_health_analyst.schemas import (
     IntakeValidationResponse,
@@ -462,10 +462,9 @@ def test_coordinator_uses_cacheable_policy_and_dynamic_brief_status():
     assert PIPELINE_TOOL_NAME in COORDINATOR_STATIC_INSTRUCTION
 
 
-def test_coordinator_is_bounded_and_exposes_document_search():
-    """Verify the tool-round limit and the document search tool are attached."""
-    assert isinstance(root_agent.before_model_callback, ToolRoundLimit)
-    assert root_agent.before_model_callback.max_rounds == 5
+def test_coordinator_exposes_document_search_without_custom_round_limit():
+    """Runaway loops are bounded by ADK's max_llm_calls, not a custom model callback."""
+    assert root_agent.before_model_callback is None
     names = [getattr(t, "name", getattr(t, "__name__", "")) for t in root_agent.tools]
     assert "search_brief_documents" in names
 
@@ -535,3 +534,17 @@ def test_extractor_prompt_asks_for_bare_values():
     """
     prompt = " ".join(PromptTemplate.BRIEF_EXTRACTOR.split())
     assert "without parenthetical notes" in prompt
+
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+MAX_LLM_CALLS = "20"
+
+
+def test_llm_call_cap_is_configured_for_local_runs_and_deployment():
+    """ADK_MAX_LLM_CALLS (read by RunConfig) caps model calls per run locally and deployed."""
+    env_example = (REPO_ROOT / ".env.example").read_text()
+    assert f"ADK_MAX_LLM_CALLS={MAX_LLM_CALLS}" in env_example
+
+    service_tf = (REPO_ROOT / "deployment/terraform/single-project/service.tf").read_text()
+    assert '"ADK_MAX_LLM_CALLS"' in service_tf
+    assert f'value = "{MAX_LLM_CALLS}"' in service_tf

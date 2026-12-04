@@ -1,3 +1,4 @@
+from google.genai import types as genai_types
 from google.adk.agents import LlmAgent
 
 from company_health_analyst.app_utils.config import (
@@ -6,7 +7,6 @@ from company_health_analyst.app_utils.config import (
     THINKING_EXTRACTOR,
     THINKING_SYNTHESIZER,
 )
-from company_health_analyst.app_utils.thinking import thinking_config
 from company_health_analyst.prompts import PromptTemplate
 from company_health_analyst.schemas import BriefPatch, ExtractorOutput
 from company_health_analyst.workflows.specialist_payload import inject_specialist_payload
@@ -25,7 +25,7 @@ brief_extractor = LlmAgent(
     include_contents="none",
     output_schema=ExtractorOutput,
     before_model_callback=inject_specialist_payload,
-    generate_content_config=thinking_config(THINKING_EXTRACTOR),
+    generate_content_config=genai_types.GenerateContentConfig(thinking_config=THINKING_EXTRACTOR),
 )
 
 brief_editor = LlmAgent(
@@ -37,12 +37,12 @@ brief_editor = LlmAgent(
     include_contents="none",
     output_schema=BriefPatch,
     before_model_callback=inject_specialist_payload,
-    generate_content_config=thinking_config(THINKING_EDITOR),
+    generate_content_config=genai_types.GenerateContentConfig(thinking_config=THINKING_EDITOR),
 )
 
 report_synthesizer_agent = LlmAgent(
     name="report_synthesizer_agent",
     model=AGENT_MODEL,
     instruction=PromptTemplate.REPORT_SYNTHESIZER,
-    generate_content_config=thinking_config(THINKING_SYNTHESIZER),
+    generate_content_config=genai_types.GenerateContentConfig(thinking_config=THINKING_SYNTHESIZER),
 )

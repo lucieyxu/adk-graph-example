@@ -163,14 +163,15 @@ source text; anything else is dropped.**
 | `brief_editor` | `LOW` | Small targeted patches on an existing brief. |
 | `report_synthesizer_agent` | `LOW` | Structured inputs are already gathered by code. |
 
-- Levels are set per agent with `THINKING_COORDINATOR`, `THINKING_EXTRACTOR`, `THINKING_EDITOR`
-  and `THINKING_SYNTHESIZER` (`LOW`, `MEDIUM`, `HIGH` or `DEFAULT`); `THINKING_LEVEL_OVERRIDE`
-  forces one level everywhere for like-for-like benchmarking against the baselines.
+- Each level is a `types.ThinkingConfig` object defined directly in `app_utils/config.py`
+  (`THINKING_COORDINATOR`, `THINKING_EXTRACTOR`, `THINKING_EDITOR`, `THINKING_SYNTHESIZER`) and
+  passed as-is to the agent; edit those objects for like-for-like benchmarking against the
+  baselines.
 - Token budget: the coordinator's policy is a byte-stable `static_instruction`
   (`COORDINATOR_STATIC_INSTRUCTION`), so it is cacheable across turns and sessions; only the
   short, length-capped `<brief_status>` block changes per turn.
-- `ToolRoundLimit(max_rounds=5)` caps consecutive tool rounds per user turn, withdrawing tools
-  and appending an "answer now" instruction when the cap is reached.
+- ADK's built-in `RunConfig.max_llm_calls` (`ADK_MAX_LLM_CALLS=20`) caps model calls per run,
+  so a runaway tool loop ends with `LlmCallsLimitExceededError` instead of burning tokens.
 - `search_brief_documents` runs under a 90-second `asyncio.timeout` and reports a timeout as a
   user-facing error. Model calls in the document service retry transient errors (throttling,
   5xx, network) with `tenacity`, up to three attempts.

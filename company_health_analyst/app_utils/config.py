@@ -18,7 +18,10 @@ GCP_LOCATION = os.getenv("GOOGLE_CLOUD_LOCATION") or os.getenv("GCP_LOCATION") o
 
 AGENT_MODEL = os.getenv("AGENT_MODEL", "gemini-3.8-flash")
 
-# Applied to every model call (agents and the intent classifier) so that topologies are
-# compared on architecture, not per-agent tuning. MEDIUM is the gemini-3.8-flash default;
-# that model rejects MINIMAL.
-THINKING_LEVEL = types.ThinkingLevel(os.getenv("THINKING_LEVEL", "MEDIUM").upper())
+# Per-agent thinking, passed as-is to each agent's GenerateContentConfig. Routing, editing
+# and synthesis stay fast at LOW; the extractor keeps the model default to protect precision
+# on multi-page, multi-source extraction. gemini-3.8-flash rejects MINIMAL.
+THINKING_COORDINATOR = types.ThinkingConfig(thinking_level=types.ThinkingLevel.LOW)
+THINKING_EXTRACTOR = types.ThinkingConfig()
+THINKING_EDITOR = types.ThinkingConfig(thinking_level=types.ThinkingLevel.LOW)
+THINKING_SYNTHESIZER = types.ThinkingConfig(thinking_level=types.ThinkingLevel.LOW)

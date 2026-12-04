@@ -17,6 +17,7 @@ from benchmarks.instrumentation import (
     parse_span_name,
 )
 
+INFERENCE = "generate_content gemini-3.8-flash"
 USAGE = types.GenerateContentResponseUsageMetadata(
     prompt_token_count=1200,
     cached_content_token_count=800,
@@ -113,6 +114,7 @@ async def test_adk_request_is_attributed_to_its_agent_label(
     assert calls[0].component == "intake_agent"
     assert calls[0].via_adk is True
     assert calls[0].streamed is False
+    assert 0 < calls[0].start_ns <= calls[0].end_ns
     assert calls[0].tokens == TokenUsage(
         prompt=1200, cached=800, thinking=64, candidates=40, total=1304
     )
@@ -207,6 +209,40 @@ def test_spans_are_routed_only_to_the_run_active_when_they_started() -> None:
     assert spans[0].duration_s >= 0
 
 
+def test_adk_inference_span_counts_as_one_model_call_per_request() -> None:
+    """ADK telemetry schema v2 has no ``call_llm`` span; ``generate_content`` replaces it."""
+    run = RunCollector()
+    agent = {"gen_ai.agent.name": "company_health_coordinator"}
+    with BenchmarkInstrumentation():
+        tracer = trace.get_tracer(__name__)
+        with run.activate(), tracer.start_as_current_span("invoke_agent coordinator"):
+            with tracer.start_as_current_span(INFERENCE, attributes=agent):
+                pass
+            # A generate_content span without ADK's agent attribute did not come from ADK.
+            with tracer.start_as_current_span(INFERENCE):
+                pass
+
+    _, spans = run.drain()
+    assert sorted((s.kind, s.name) for s in spans) == [
+        ("agent", "coordinator"),
+        ("llm", "call_llm"),
+    ]
+
+
+def test_legacy_call_llm_span_is_not_double_counted_with_its_inference_child() -> None:
+    """ADK telemetry schema v1 opens ``generate_content`` inside ``call_llm``; count it once."""
+    run = RunCollector()
+    agent = {"gen_ai.agent.name": "company_health_coordinator"}
+    with BenchmarkInstrumentation():
+        tracer = trace.get_tracer(__name__)
+        with run.activate(), tracer.start_as_current_span("call_llm"):
+            with tracer.start_as_current_span(INFERENCE, attributes=agent):
+                pass
+
+    _, spans = run.drain()
+    assert [(s.kind, s.name) for s in spans] == [("llm", "call_llm")]
+
+
 def test_exit_restores_the_sdk_methods() -> None:
     originals = (genai_models.AsyncModels.generate_content, genai_models.Models.generate_content)
 
@@ -224,7 +260,7 @@ def test_constants_match_adk() -> None:
     from google.adk.flows.llm_flows.core._model_call import ADK_AGENT_NAME_LABEL_KEY
     from google.adk.workflow.utils._workflow_hitl_utils import REQUEST_INPUT_FUNCTION_CALL_NAME
 
-    from benchmarks.session_benchmark import REQUEST_INPUT_FUNCTION
+    from benchmarks.workflow_as_tool_benchmark import REQUEST_INPUT_FUNCTION
 
     assert ADK_AGENT_LABEL == ADK_AGENT_NAME_LABEL_KEY
     assert REQUEST_INPUT_FUNCTION == REQUEST_INPUT_FUNCTION_CALL_NAME

@@ -210,5 +210,5 @@ tools/a2a-inspector/
 credentials*.json
 .git-credentials
 
-# Session benchmark output (benchmarks/session_benchmark.py)
+# Session benchmark output (benchmarks/workflow_as_tool_benchmark.py)
 benchmarks/results/

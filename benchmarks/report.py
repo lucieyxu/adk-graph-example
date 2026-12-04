@@ -117,6 +117,8 @@ class Accounting:
         adk_call_llm_spans: ADK ``call_llm`` spans; should equal ``adk_requests``.
         direct_requests: Requests that bypassed ADK, by component.
         unattributed_requests: Requests observed outside any run; should be 0.
+        requests_outside_turn_window: Requests not contained in their turn's e2e window;
+            should be 0.
         spans: ADK workflow, node, agent and tool spans observed.
         spans_outside_turn_window: Spans not contained in their turn's e2e window; should be 0.
         watched_nodes: Executions of the nodes the report highlights, by node.
@@ -129,6 +131,7 @@ class Accounting:
     adk_call_llm_spans: int
     direct_requests: dict[str, int]
     unattributed_requests: int
+    requests_outside_turn_window: int
     spans: int
     spans_outside_turn_window: int
     watched_nodes: dict[str, int]
@@ -298,6 +301,7 @@ def _accounting(
         adk_call_llm_spans=sum(span.kind == "llm" for span in spans),
         direct_requests=dict(Counter(c.component for c in calls if not c.via_adk)),
         unattributed_requests=unattributed_requests,
+        requests_outside_turn_window=sum(len(turn.calls_outside_window()) for turn in turns),
         spans=sum(span.kind != "llm" for span in spans),
         spans_outside_turn_window=sum(span.kind != "llm" for span in outside),
         watched_nodes={name: sum(s.name == name for s in watched) for name in watched_nodes},
@@ -327,9 +331,14 @@ def _avg_count(stats: Stats | None) -> str:
 
 def _table(headers: Sequence[str], rows: Iterable[Sequence[str]], align: str) -> str:
     rule = "|".join(":---" if a == "l" else "---:" for a in align)
-    lines = ["| " + " | ".join(headers) + " |", f"|{rule}|"]
-    lines += ["| " + " | ".join(row) + " |" for row in rows]
+    lines = ["| " + " | ".join(map(_cell, headers)) + " |", f"|{rule}|"]
+    lines += ["| " + " | ".join(map(_cell, row)) + " |" for row in rows]
     return "\n".join(lines)
+
+
+def _cell(value: str) -> str:
+    """Escapes pipes, which would otherwise split a table cell (e.g. regex alternations)."""
+    return value.replace("|", "\\|")
 
 
 def _mark(ok: bool) -> str:
@@ -353,7 +362,7 @@ def render_markdown(title: str, metadata: Mapping[str, str], summary: BenchmarkS
         "Latency is wall-clock time from submitting a turn until the agent's event stream ends; "
         "a session's latency is the sum of its turns. Tokens are the `usage_metadata` of every "
         "Gemini request, read at the google-genai SDK boundary, so requests that bypass ADK "
-        "(the intent classifier) are included. Cached tokens are a subset of prompt tokens. "
+        "are included as well. Cached tokens are a subset of prompt tokens. "
         f"Statistics cover the {summary.ok_runs} of {summary.measured_runs} measured runs "
         "that completed.",
         "## Session totals (per run)",
@@ -486,6 +495,9 @@ def _accounting_section(acc: Accounting) -> str:
         f"- Direct SDK requests, invisible to ADK traces but counted here: {direct or 'none'}.",
         f"- Requests outside any run: {acc.unattributed_requests} "
         f"{_mark(acc.unattributed_requests == 0)}.",
+        f"- Gemini requests inside their turn's e2e window: "
+        f"{acc.sdk_requests - acc.requests_outside_turn_window}/{acc.sdk_requests} "
+        f"{_mark(acc.requests_outside_turn_window == 0)}.",
         f"- ADK spans inside their turn's e2e window: "
         f"{acc.spans - acc.spans_outside_turn_window}/{acc.spans} "
         f"{_mark(acc.spans_outside_turn_window == 0)}.",

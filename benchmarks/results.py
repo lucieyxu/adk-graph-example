@@ -58,6 +58,10 @@ class TurnResult:
         """Spans that started before submission or ended after the last event was received."""
         return [s for s in self.spans if s.start_ns < self.start_ns or s.end_ns > self.end_ns]
 
+    def calls_outside_window(self) -> list[LlmCall]:
+        """Gemini requests that started before submission or finished after the last event."""
+        return [c for c in self.llm_calls if c.start_ns < self.start_ns or c.end_ns > self.end_ns]
+
 
 @dataclass(slots=True)
 class RunResult:

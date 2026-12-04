@@ -9,13 +9,16 @@ from benchmarks.results import RunResult, TurnKind, TurnResult
 SECOND = 1_000_000_000
 
 
-def _call(component: str, *, via_adk: bool = True, latency_s: float = 1.0) -> LlmCall:
+def _call(
+    component: str, *, via_adk: bool = True, latency_s: float = 1.0, start_s: float = 0.0
+) -> LlmCall:
     return LlmCall(
         component=component,
         via_adk=via_adk,
         model="m",
         streamed=via_adk,
-        start_ns=0,
+        start_ns=int(start_s * SECOND),
+        end_ns=int((start_s + latency_s) * SECOND),
         latency_s=latency_s,
         ttft_s=0.2 if via_adk else None,
         tokens=TokenUsage(prompt=1000, cached=400, thinking=50, candidates=100, total=1150),
@@ -174,6 +177,7 @@ def test_accounting_reconciles_requests_and_spans() -> None:
     assert acc.adk_requests == 4
     assert acc.adk_call_llm_spans == 4
     assert acc.direct_requests == {"router/classify": 2}
+    assert acc.requests_outside_turn_window == 0
     assert acc.spans == 6
     assert acc.spans_outside_turn_window == 0
     assert acc.watched_nodes == {"run_web_search": 2, "join_search_results": 2}
@@ -190,6 +194,21 @@ def test_span_escaping_its_turn_window_is_flagged() -> None:
     assert summary.accounting.watched_outside_turn_window == 1
     span = next(s for s in summary.spans if s.name == "run_internal_search")
     assert span.outside_turn_window == 1
+
+
+@pytest.mark.parametrize(("start_s", "latency_s"), [(-0.5, 1.0), (4.0, 2.0)])
+def test_request_escaping_its_turn_window_is_flagged(start_s: float, latency_s: float) -> None:
+    run = _run(1, 10.0)
+    late = _call("report_synthesizer_agent", start_s=start_s, latency_s=latency_s)
+    run.turns[-1].llm_calls.append(late)
+
+    summary = summarize([run], unattributed_requests=0)
+
+    assert run.turns[-1].calls_outside_window() == [late]
+    assert summary.accounting.requests_outside_turn_window == 1
+    assert "Gemini requests inside their turn's e2e window: 3/4 ❌" in render_markdown(
+        "t", {}, summary
+    )
 
 
 def test_render_markdown_has_every_section() -> None:
@@ -211,4 +230,14 @@ def test_render_markdown_has_every_section() -> None:
         assert heading in report
     assert "| e2e latency (s) | 15.00 | 15.00 | 19.50 |" in report
     assert "`router/classify` ×2" in report
+    assert "Gemini requests inside their turn's e2e window: 6/6 ✅" in report
     assert "| 1 ask: report generated | 1/2 | ❌ |" in report
+
+
+def test_table_cells_escape_pipes() -> None:
+    run = _run(1, 10.0)
+    run.checks = {"2 upload: reply mentions year|time": True}
+
+    report = render_markdown("t", {}, summarize([run], unattributed_requests=0))
+
+    assert "| 2 upload: reply mentions year\\|time | 1/1 | ✅ |" in report

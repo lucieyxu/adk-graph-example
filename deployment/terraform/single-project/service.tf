@@ -42,6 +42,12 @@ resource "google_vertex_ai_reasoning_engine" "app" {
         value = google_storage_bucket.logs_data_bucket.name
       }
 
+      # Caps model calls per run (ADK RunConfig.max_llm_calls) to bound runaway tool loops.
+      env {
+        name  = "ADK_MAX_LLM_CALLS"
+        value = "20"
+      }
+
       # GOOGLE_CLOUD_PROJECT is reserved by Agent Runtime (the platform injects
       # it) and rejected in deployment_spec.env; GOOGLE_CLOUD_LOCATION is allowed.
       env {

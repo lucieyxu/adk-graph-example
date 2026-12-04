@@ -5,14 +5,22 @@ that concurrent runs stay separated:
 
 * **google-genai SDK hooks.** The public ``generate_content`` and ``generate_content_stream``
   methods of ``Models`` and ``AsyncModels`` are wrapped at class level. Every Gemini request in
-  the process passes through them: ADK agents (via ``google.adk.models.Gemini``) as well as
-  out-of-band calls such as ``classify_intent_async``, which bypass ADK and therefore never
-  appear in ADK telemetry. Token usage is read from each response's ``usage_metadata``.
+  the process passes through them: ADK agents (via ``google.adk.models.Gemini``) as well as any
+  out-of-band call that bypasses ADK and therefore never appears in ADK telemetry. Token usage
+  is read from each response's ``usage_metadata``.
 * **ADK OpenTelemetry spans.** A span processor records ADK's ``invoke_workflow``,
-  ``invoke_node``, ``invoke_agent``, ``execute_tool`` and ``call_llm`` spans. This includes the
+  ``invoke_node``, ``invoke_agent`` and ``execute_tool`` spans plus one model-call span per
+  Gemini request, including those of a workflow running inside a ``NodeTool``. This covers the
   deterministic graph nodes (``run_web_search``, ``run_internal_search``,
-  ``join_search_results``): ADK does emit ``invoke_node`` spans for them, but those spans carry
-  no event id, which is what trace viewers key on, so the playground trace view drops them.
+  ``join_search_results``): ADK emits an ``invoke_node`` span for each of them, and they are read
+  here straight from the tracer provider, independently of what the playground's trace view
+  shows.
+
+Model calls are reported as ``llm`` spans named ``call_llm`` under both ADK telemetry schemas.
+The default schema (v2, GenAI semconv aligned) has no ``call_llm`` span: each request gets a
+``generate_content <model>`` span carrying ADK's ``gen_ai.agent.name`` attribute instead. The
+legacy schema (v1, ``ADK_TELEMETRY_SCHEMA_VERSION_OPT_IN=1``) opens that span inside a
+``call_llm`` span, so the inner one is skipped there to count every request exactly once.
 """
 
 from __future__ import annotations
@@ -58,6 +66,11 @@ _SPAN_PREFIXES: tuple[tuple[str, SpanKind], ...] = (
     ("execute_tool ", "tool"),
 )
 _ADK_MODEL_CALL_SPAN = "call_llm"
+# Per-request inference span (``generate_content <model>``); the only model-call span under ADK
+# telemetry schema v2. ADK stamps the calling agent on it, which sets it apart from spans that
+# other GenAI instrumentation may emit for out-of-band requests.
+_ADK_INFERENCE_SPAN = "generate_content"
+_GEN_AI_AGENT_NAME = "gen_ai.agent.name"
 # Wrapper ADK opens around parallel tool calls; each call also gets its own execute_tool span.
 _ADK_TOOL_BATCH_SPAN = "execute_tool (merged)"
 
@@ -84,6 +97,23 @@ def parse_span_name(name: str) -> tuple[SpanKind, str] | None:
         if name.startswith(prefix):
             return kind, name.removeprefix(prefix)
     return None
+
+
+def is_adk_inference_span(span: ReadableSpan) -> bool:
+    """Tells whether a span is the per-request ``generate_content`` span of an ADK agent.
+
+    Args:
+        span: A started or finished OpenTelemetry span.
+
+    Returns:
+        True when the span is named ``generate_content`` (optionally followed by the model) and
+        carries the ``gen_ai.agent.name`` attribute ADK stamps on the model calls it issues.
+    """
+    name = span.name
+    if name != _ADK_INFERENCE_SPAN and not name.startswith(f"{_ADK_INFERENCE_SPAN} "):
+        return False
+    attributes = span.attributes or {}
+    return bool(attributes.get(_GEN_AI_AGENT_NAME))
 
 
 @dataclass(frozen=True, slots=True)
@@ -133,12 +163,13 @@ class LlmCall:
 
     Attributes:
         component: The ADK agent that issued the request or, for out-of-band requests,
-            ``<innermost ADK node>/<calling function>`` (e.g.
-            ``route_user_request/classify_intent_async``).
+            ``<innermost ADK node or agent>/<calling function>`` (e.g.
+            ``validate_intake_node/summarize_brief``).
         via_adk: Whether ADK issued the request; False for direct google-genai calls.
         model: The requested model.
         streamed: Whether the request used ``generate_content_stream``.
         start_ns: Wall-clock start (``time.time_ns``), comparable with span timestamps.
+        end_ns: Wall-clock time the response, or the stream, finished (``time.time_ns``).
         latency_s: Seconds until the response, or the final stream chunk, arrived.
         ttft_s: Seconds until the first stream chunk arrived; None for unary requests.
         tokens: Token usage reported in the response.
@@ -150,6 +181,7 @@ class LlmCall:
     model: str
     streamed: bool
     start_ns: int
+    end_ns: int
     latency_s: float
     ttft_s: float | None
     tokens: TokenUsage
@@ -176,8 +208,14 @@ class SpanTiming:
 
     @classmethod
     def from_span(cls, span: ReadableSpan) -> Self | None:
-        """Builds a timing from a finished span, or None if it is not an ADK span of interest."""
+        """Builds a timing from a finished span, or None if it is not an ADK span of interest.
+
+        ADK inference spans are reported as model calls named ``call_llm``, whichever telemetry
+        schema emitted them.
+        """
         parsed = parse_span_name(span.name)
+        if parsed is None and is_adk_inference_span(span):
+            parsed = ("llm", _ADK_MODEL_CALL_SPAN)
         if parsed is None or span.start_time is None or span.end_time is None:
             return None
         kind, name = parsed
@@ -261,8 +299,17 @@ class _SpanRouter(SpanProcessor):
             return
         self._open.pop(span_id, None)
         run = self._owners.pop(span_id, None)
-        if run is not None and (timing := SpanTiming.from_span(span)) is not None:
+        if run is None or self._inside_legacy_model_call(span):
+            return
+        if (timing := SpanTiming.from_span(span)) is not None:
             run.add_span(timing)
+
+    def _inside_legacy_model_call(self, span: ReadableSpan) -> bool:
+        """Tells whether an inference span sits in a ``call_llm`` span already counted for it."""
+        if span.parent is None or not is_adk_inference_span(span):
+            return False
+        parent = self._open.get(span.parent.span_id)
+        return parent is not None and parent.name == _ADK_MODEL_CALL_SPAN
 
     def enclosing_component(self) -> str | None:
         """Names the innermost open ADK node or agent span of the current context, if any."""
@@ -331,6 +378,7 @@ class _PendingCall:
                 model=self._model,
                 streamed=self._streamed,
                 start_ns=self._start_ns,
+                end_ns=time.time_ns(),
                 latency_s=time.perf_counter() - self._started,
                 ttft_s=ttft_s,
                 tokens=TokenUsage.from_metadata(usage),
